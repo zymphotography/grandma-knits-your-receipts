@@ -1,0 +1,37 @@
+import os
+import tempfile
+
+os.environ["LEDGER_DB"] = tempfile.mktemp(suffix=".db")
+import app  # noqa: E402
+
+
+def test_parse():
+    assert app.parse_entry("coffee 4.50 with Sam") == (4.5, "coffee")
+    assert app.parse_entry("rent 900") == (900.0, "rent")
+    assert app.parse_entry("房租 900") == (900.0, "rent")
+    assert app.parse_entry("mystery thing 13.37") == (13.37, "other")
+    assert app.parse_entry("no amount here") is None
+
+
+def test_add_and_state():
+    r = app.add_entry("coffee 4.50")
+    assert r["ok"] and r["category"] == "coffee"
+    r = app.add_entry("coffee 100")  # busts the 60 budget
+    assert "over your 60 budget" in r["grandma"]
+    state = app.sweater_state()
+    assert state["totals"]["coffee"] == 104.5
+    assert state["patches"][0]["over"] is True
+    assert app.add_entry("free hug")["ok"] is False
+
+
+def test_ledger_and_local_file():
+    text = app.ledger_text()
+    assert "GRAND TOTAL" in text and "coffee" in text
+    r = app.file_to_box()  # no gateway configured -> local demo filing
+    assert r["ok"] and r["filed"] == "local"
+    os.unlink(os.path.join(os.path.dirname(app.__file__), r["name"]))
+
+
+if __name__ == "__main__":
+    test_parse(); test_add_and_state(); test_ledger_and_local_file()
+    print("ALL TESTS PASS")
