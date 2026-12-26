@@ -19,6 +19,8 @@ import json
 import os
 import re
 import sqlite3
+import time
+import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -90,6 +92,24 @@ def parse_entry(text):
     return float(chosen.group(2).replace(",", "")), cat
 
 
+ROASTS = {
+    "coffee": "{amt} for bean water?! I raised you on tap water and spite, dear.",
+    "food": "{amt} on {item} — your stove is right there, gathering dust and judgement.",
+    "rent": "{amt} for {item}. The landlord knits nothing and still gets the biggest patch.",
+    "transport": "{amt} to go somewhere? Your legs were free, dear. I checked.",
+    "fun": "{amt} on {item}. Fun. In this economy. Bold stitch, dear.",
+    "gear": "{amt} on {item} — another toy for the drawer of good intentions.",
+    "bills": "{amt} for {item}. Keeping the lights on so you can see the sweater. Fair.",
+    "other": "{amt} on {item}. Even I don't know what that is, and I've seen everything.",
+}
+DISASTER_LINE = "YOU DIDN'T BREAK THE BUDGET. YOU BROKE THE SWEATER."
+
+
+def roast(note, cat, amount):
+    item = re.sub(r"\$?\s*\d[\d,]*(?:\.\d{1,2})?", "", note).strip(" .,-") or cat
+    return ROASTS[cat].format(amt=f"{amount:.2f}", item=item[:60])
+
+
 def add_entry(text):
     parsed = parse_entry(text)
     if parsed is None:
@@ -103,10 +123,11 @@ def add_entry(text):
     total = state["totals"].get(cat, 0)
     budget = BUDGETS[cat]
     if total > budget:
-        say = (f"Another {cat} patch?! That's {total:.2f} this month, "
-               f"over your {budget} budget. This sweater is getting uglier and so is your bank account.")
+        say = (f"{roast(text, cat, amount)} That's {total:.2f} on {cat} this month, "
+               f"over your {budget} budget. {DISASTER_LINE}")
     else:
-        say = f"Knit. {cat} +{amount:.2f} — {total:.2f} of {budget} this month. Lovely and hideous."
+        say = (f"Knit. {roast(text, cat, amount)} "
+               f"{cat} {total:.2f} of {budget} this month. Lovely and hideous.")
     return {"ok": True, "category": cat, "amount": amount, "grandma": say, "state": state}
 
 
@@ -189,11 +210,20 @@ def file_to_box():
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"attributes\"\r\n\r\n{attrs}\r\n"
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
             f"Content-Type: text/plain\r\n\r\n").encode() + body + f"\r\n--{boundary}--\r\n".encode()
-        req = urllib.request.Request(
-            f"{BOX_GATEWAY_URL}/upload/files/content", data=payload, method="POST",
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            result = json.loads(resp.read())
+        # Box gateway occasionally 500s on first hit (seen live 2026-12-26);
+        # retry exactly once on 5xx before giving up.
+        for attempt in (1, 2):
+            req = urllib.request.Request(
+                f"{BOX_GATEWAY_URL}/upload/files/content", data=payload, method="POST",
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    result = json.loads(resp.read())
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500 or attempt == 2:
+                    raise
+                time.sleep(1)
         receipt.update(filed="box", box_file_id=result["entries"][0]["id"])
         grandma = f"Filed in Box as {name}. The key never touched this Sprite, dear."
     with db() as conn:
@@ -217,7 +247,8 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .sub{font-style:italic;opacity:.92}
  #sweater{filter:drop-shadow(0 14px 0 rgba(61,12,30,.55))}
  #sweater svg{width:100%;height:auto;display:block}
- .patch{}
+ #sweater.disaster svg{animation:shake .5s ease-in-out 3}
+ @keyframes shake{0%,100%{transform:rotate(0)}25%{transform:rotate(-1.2deg)}75%{transform:rotate(1.2deg)}}
  form{display:flex;gap:10px;margin:20px 0;flex-wrap:wrap}
  input{flex:1;min-width:220px;font-size:20px;padding:14px;border-radius:12px;border:4px solid #ffd23f}
  button{font-size:19px;padding:14px 20px;border-radius:12px;border:0;background:#ffd23f;color:#5b2333;
@@ -281,6 +312,31 @@ function patchSvg(p,i){
   <text x="${cx}" y="${cy+h/2-8}" text-anchor="middle" font-size="${12*fs}"
    fill="${esc(p.colors[1])}">${stitches} · budget ${p.budget}${p.over?' · OVER!':''}</text></g>`;
 }
+// Disaster transformation (6.3 round 3): bust a budget and a giant crooked
+// reindeer gets knitted across the whole sweater, cuffs unraveling.
+function disasterSvg(){
+ return `<g transform="rotate(-6 400 400)">
+  <path d="M150,470 q60,26 34,58 q-20,26 22,30" fill="none" stroke="#ffd23f" stroke-width="5" stroke-linecap="round"/>
+  <path d="M650,470 q-60,26 -34,58 q20,26 -22,30" fill="none" stroke="#ff2e88" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="212" cy="566" r="17" fill="#ffd23f"/><circle cx="588" cy="566" r="17" fill="#ff2e88"/>
+  <path d="M212,566 q40,-30 90,-8 M588,566 q-40,-30 -90,-8" fill="none" stroke="#fff8e7" stroke-width="3"/>
+  <ellipse cx="400" cy="430" rx="168" ry="96" fill="#a9744f" stroke="#fff8e7" stroke-width="6" stroke-dasharray="11 6"/>
+  <path d="M300,500 L282,586 M356,518 L350,590 M452,518 L466,588 M508,496 L532,580"
+   stroke="#a9744f" stroke-width="26" stroke-linecap="round"/>
+  <path d="M282,586 h34 M350,590 h34 M466,588 h34 M532,580 h34" stroke="#3d0c1e" stroke-width="13" stroke-linecap="round"/>
+  <ellipse cx="548" cy="318" rx="74" ry="58" fill="#c08a5e" stroke="#fff8e7" stroke-width="6" stroke-dasharray="11 6" transform="rotate(14 548 318)"/>
+  <path d="M512,272 q-44,-72 -96,-78 M470,232 q-34,-6 -52,-34 M492,252 q-8,-38 -34,-54"
+   fill="none" stroke="#ffd23f" stroke-width="11" stroke-linecap="round"/>
+  <path d="M574,262 q6,-84 52,-112 M606,206 q30,-16 34,-48 M592,232 q34,-20 62,-14"
+   fill="none" stroke="#06d6a0" stroke-width="11" stroke-linecap="round"/>
+  <circle cx="612" cy="348" r="24" fill="#ff0000" stroke="#fff8e7" stroke-width="5"/>
+  <path d="M522,302 l22,22 M544,302 l-22,22" stroke="#3d0c1e" stroke-width="8" stroke-linecap="round"/>
+  <path d="M560,386 q30,16 58,2" fill="none" stroke="#3d0c1e" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="330" cy="408" r="15" fill="#ff2e88"/><circle cx="404" cy="452" r="15" fill="#00b4d8"/>
+  <circle cx="468" cy="398" r="15" fill="#ffd23f"/><circle cx="366" cy="478" r="13" fill="#06d6a0"/>
+  <text x="400" y="248" text-anchor="middle" font-size="27" font-weight="bold" fill="#ffd23f"
+   stroke="#3d0c1e" stroke-width="1">BUDGET: BROKEN</text></g>`;
+}
 function sweaterSvg(patches){
  const body='M262,138 L538,138 L556,592 L244,592 Z';
  const sleeveL='M268,150 L104,308 L178,388 L262,300 Z';
@@ -311,6 +367,7 @@ function sweaterSvg(patches){
  <ellipse cx="400" cy="126" rx="64" ry="26" fill="#3d0c1e"/>
  ${patches.length?patches.map(patchSvg).join('')
   :'<text x="400" y="400" text-anchor="middle" font-size="24" fill="#fff8e7">No patches yet. Spend something, dear.</text>'}
+ ${patches.some(p=>p.over)?disasterSvg():''}
  ${poms}</svg>`;
 }
 async function refresh(){const s=await(await fetch('/api/state')).json();render(s)}
@@ -328,7 +385,9 @@ function renderReceipt(r){
 }
 function render(s){
  renderReceipt(s.last_filing);
- document.getElementById('sweater').innerHTML=sweaterSvg(s.patches);
+ const sw=document.getElementById('sweater');
+ sw.innerHTML=sweaterSvg(s.patches);
+ sw.classList.toggle('disaster',s.patches.some(p=>p.over));
  document.getElementById('total').textContent='Sweater total: '+s.grand_total.toFixed(2)+
   (s.box_configured?' · Box connector: wired':' · Box connector: not wired yet (demo mode)');
  document.getElementById('recent').innerHTML=s.recent.map(r=>
@@ -337,7 +396,7 @@ function render(s){
  const over=s.patches.filter(p=>p.over).sort((a,b)=>b.total/b.budget-a.total/a.budget)[0];
  const g=document.getElementById('grandma');
  if(over&&!g.dataset.fresh){
-  g.textContent=`👵 Another ${over.category} patch?! That's ${over.total.toFixed(2)} this month, over your ${over.budget} budget. This sweater is getting uglier and so is your bank account.`;
+  g.textContent=`👵 ${over.total.toFixed(2)} on ${over.category}, over your ${over.budget} budget. YOU DIDN'T BREAK THE BUDGET. YOU BROKE THE SWEATER.`;
   g.classList.add('scolding');
  }else if(!over){g.classList.remove('scolding');}
 }

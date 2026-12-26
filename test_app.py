@@ -24,6 +24,8 @@ def test_page_safety_and_demo():
     assert "sweaterSvg" in app.PAGE  # real sweater silhouette, not card wall
     assert "Filing receipt" in app.PAGE  # Box receipt card (Momo round 2)
     assert "skewX" in app.PAGE  # deliberately wonky patches
+    assert "disasterSvg" in app.PAGE and "BUDGET: BROKEN" in app.PAGE  # round 3
+    assert "YOU BROKE THE SWEATER" in app.PAGE
 
 
 def test_add_and_state():
@@ -31,6 +33,8 @@ def test_add_and_state():
     assert r["ok"] and r["category"] == "coffee"
     r = app.add_entry("coffee 100")  # busts the 60 budget
     assert "over your 60 budget" in r["grandma"]
+    assert "bean water" in r["grandma"]  # roast names the actual spend
+    assert "YOU DIDN'T BREAK THE BUDGET. YOU BROKE THE SWEATER." in r["grandma"]
     state = app.sweater_state()
     assert state["totals"]["coffee"] == 104.5
     assert state["patches"][0]["over"] is True
@@ -50,6 +54,33 @@ def test_ledger_and_local_file():
     assert app.sweater_state()["last_filing"]["name"] == r["name"]
 
 
+def test_box_retry_once_on_500():
+    import io
+    import json as _json
+    import urllib.error
+    calls = []
+
+    class Resp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def flaky(req, timeout=30):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(req.full_url, 500, "boom", None, None)
+        return Resp(_json.dumps({"entries": [{"id": "42"}]}).encode())
+
+    old_url, old_open = app.BOX_GATEWAY_URL, app.urllib.request.urlopen
+    app.BOX_GATEWAY_URL = "http://sprite.internal/v1/gateway/box/test"
+    app.urllib.request.urlopen = flaky
+    try:
+        r = app.file_to_box()
+    finally:
+        app.BOX_GATEWAY_URL, app.urllib.request.urlopen = old_url, old_open
+    assert r["filed"] == "box" and r["box_file_id"] == "42" and len(calls) == 2
+
+
 if __name__ == "__main__":
     test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
+    test_box_retry_once_on_500()
     print("ALL TESTS PASS")
