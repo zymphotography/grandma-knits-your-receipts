@@ -26,6 +26,8 @@ def test_page_safety_and_demo():
     assert "skewX" in app.PAGE  # deliberately wonky patches
     assert "disasterSvg" in app.PAGE and "BUDGET: BROKEN" in app.PAGE  # round 3
     assert "YOU BROKE THE SWEATER" in app.PAGE
+    assert "Reset ledger" in app.PAGE and "/api/reset" in app.PAGE  # round 4 clean demo
+    assert "app.box.com/file/" in app.PAGE  # clickable Box receipt link
 
 
 def test_add_and_state():
@@ -78,9 +80,18 @@ def test_box_retry_once_on_500():
     finally:
         app.BOX_GATEWAY_URL, app.urllib.request.urlopen = old_url, old_open
     assert r["filed"] == "box" and r["box_file_id"] == "42" and len(calls) == 2
+    assert r["receipt"]["box_url"] == "https://app.box.com/file/42"
+    assert app.last_filing()["box_url"] == "https://app.box.com/file/42"
+
+
+def test_reset_clears_everything():
+    assert app.sweater_state()["grand_total"] > 0
+    r = app.reset_ledger()
+    assert r["ok"] and r["state"]["grand_total"] == 0
+    assert r["state"]["patches"] == [] and r["state"]["last_filing"] is None
 
 
 if __name__ == "__main__":
     test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
-    test_box_retry_once_on_500()
+    test_box_retry_once_on_500(); test_reset_clears_everything()
     print("ALL TESTS PASS")

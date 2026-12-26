@@ -131,6 +131,17 @@ def add_entry(text):
     return {"ok": True, "category": cat, "amount": amount, "grandma": say, "state": state}
 
 
+def reset_ledger():
+    """Clean demo state (Momo round 4): wipe entries + filings so every
+    demo run starts from a blank sweater instead of piling onto old data."""
+    with db() as conn:
+        conn.execute("DELETE FROM entries")
+        conn.execute("DELETE FROM filings")
+    return {"ok": True,
+            "grandma": "Fresh sweater, dear. Not a stitch on it — yet.",
+            "state": sweater_state()}
+
+
 def sweater_state():
     with db() as conn:
         rows = conn.execute(
@@ -159,7 +170,10 @@ def last_filing():
         return None
     keys = ["filed_at", "name", "filed", "box_file_id", "bytes",
             "entries", "grand_total", "verdict"]
-    return dict(zip(keys, row))
+    receipt = dict(zip(keys, row))
+    if receipt["box_file_id"]:
+        receipt["box_url"] = f"https://app.box.com/file/{receipt['box_file_id']}"
+    return receipt
 
 
 def ledger_text():
@@ -225,6 +239,7 @@ def file_to_box():
                     raise
                 time.sleep(1)
         receipt.update(filed="box", box_file_id=result["entries"][0]["id"])
+        receipt["box_url"] = f"https://app.box.com/file/{receipt['box_file_id']}"
         grandma = f"Filed in Box as {name}. The key never touched this Sprite, dear."
     with db() as conn:
         conn.execute(
@@ -242,20 +257,22 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>Grandma Knits Your Receipts</title>
 <style>
  body{margin:0;font-family:Georgia,serif;background:repeating-linear-gradient(45deg,#5b2333 0 28px,#6d2a3f 28px 56px);color:#fff8e7}
- main{max-width:860px;margin:0 auto;padding:24px 16px 48px}
- h1{font-size:clamp(28px,6vw,52px);text-shadow:3px 3px 0 #ff2e88,-2px -2px 0 #00b4d8;margin:8px 0}
- .sub{font-style:italic;opacity:.92}
- #sweater{filter:drop-shadow(0 14px 0 rgba(61,12,30,.55))}
+ main{max-width:820px;margin:0 auto;padding:12px 16px 40px}
+ h1{font-size:clamp(24px,4.6vw,40px);text-shadow:3px 3px 0 #ff2e88,-2px -2px 0 #00b4d8;margin:4px 0}
+ .sub{font-style:italic;opacity:.92;margin:6px 0 10px;font-size:15px;line-height:1.45}
+ #sweater{filter:drop-shadow(0 14px 0 rgba(61,12,30,.55));max-width:680px;margin:0 auto}
  #sweater svg{width:100%;height:auto;display:block}
  #sweater.disaster svg{animation:shake .5s ease-in-out 3}
  @keyframes shake{0%,100%{transform:rotate(0)}25%{transform:rotate(-1.2deg)}75%{transform:rotate(1.2deg)}}
- form{display:flex;gap:10px;margin:20px 0;flex-wrap:wrap}
+ form{display:flex;gap:10px;margin:14px 0;flex-wrap:wrap}
  input{flex:1;min-width:220px;font-size:20px;padding:14px;border-radius:12px;border:4px solid #ffd23f}
  button{font-size:19px;padding:14px 20px;border-radius:12px;border:0;background:#ffd23f;color:#5b2333;
    font-weight:bold;cursor:pointer;box-shadow:0 5px 0 #b8860b}
  button:active{transform:translateY(4px);box-shadow:none}
  button:disabled{opacity:.55;cursor:wait}
  #demo{background:#06d6a0;box-shadow:0 5px 0 #048a66}
+ #reset{background:#fff8e7;box-shadow:0 5px 0 #b8a888;font-size:16px;padding:12px 16px}
+ #receipt a{color:#0a7d42;font-weight:bold}
  #grandma{background:#fff8e7;color:#5b2333;border-radius:16px;padding:16px 18px;font-size:20px;min-height:30px}
  #grandma.scolding{background:#ffe3e3;outline:4px solid #ff0000}
  #receipt{display:none;background:#fff8e7;color:#5b2333;border:4px dashed #0a7d42;
@@ -264,20 +281,31 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  #receipt b{font-size:19px}
  #receipt .verdict{font-style:italic}
  #recent{font-size:15px;opacity:.95;line-height:1.7}
- .total{font-size:24px;margin:14px 0}
+ .total{font-size:22px;margin:10px 0;text-align:center}
  .row{display:flex;gap:10px;flex-wrap:wrap}
+ @media (max-width:560px){
+  main{padding:10px 12px 32px}
+  .sub{font-size:14px}
+  form{flex-direction:column}
+  input{min-width:0;width:100%;box-sizing:border-box;font-size:18px}
+  form button,.row button{width:100%}
+  #grandma{font-size:18px}
+  .total{font-size:19px}
+  #receipt{font-size:15px}
+ }
 </style></head><body><main>
 <h1>🧶 Grandma Knits Your Receipts</h1>
-<p class="sub">A personal ledger agent living on a Fly Sprite. Tell grandma what you spent —
-she knits it into the ugliest Christmas sweater on the internet and files the ledger in Box
-through a Sprites connector. The Box key never touches this machine.</p>
+<p class="sub">A ledger agent living on a Fly Sprite. Tell grandma what you spent — she knits it
+into the ugliest sweater on the internet and files the ledger in Box via a Sprites connector.
+The Box key never touches this machine.</p>
 <div id="sweater"></div>
 <div class="total" id="total"></div>
 <form id="f"><input id="note" placeholder="coffee 4.50 · rent 900 · ramen 12" autocomplete="off">
 <button>Knit it</button></form>
 <div id="grandma">Come in, dear. What did you buy?</div>
-<p class="row"><button id="demo">▶ One-click demo</button>
-<button id="file">📦 File the ledger in Box</button></p>
+<p class="row"><button id="demo">▶ One-click demo (fresh sweater)</button>
+<button id="file">📦 File the ledger in Box</button>
+<button id="reset">🧹 Reset ledger</button></p>
 <div id="receipt" role="status"></div>
 <div id="recent"></div>
 <script>
@@ -334,7 +362,7 @@ function disasterSvg(){
   <path d="M560,386 q30,16 58,2" fill="none" stroke="#3d0c1e" stroke-width="7" stroke-linecap="round"/>
   <circle cx="330" cy="408" r="15" fill="#ff2e88"/><circle cx="404" cy="452" r="15" fill="#00b4d8"/>
   <circle cx="468" cy="398" r="15" fill="#ffd23f"/><circle cx="366" cy="478" r="13" fill="#06d6a0"/>
-  <text x="400" y="248" text-anchor="middle" font-size="27" font-weight="bold" fill="#ffd23f"
+  <text x="400" y="222" text-anchor="middle" font-size="19" font-weight="bold" letter-spacing="3" fill="#ffd23f"
    stroke="#3d0c1e" stroke-width="1">BUDGET: BROKEN</text></g>`;
 }
 function sweaterSvg(patches){
@@ -375,7 +403,8 @@ function renderReceipt(r){
  const el=document.getElementById('receipt');
  if(!r){el.style.display='none';return;}
  const where=r.filed==='box'
-  ?`📦 Filed in <b>Box</b> via Sprites connector${r.box_file_id?' · Box file ID '+esc(r.box_file_id):''}`
+  ?`📦 Filed in <b>Box</b> via Sprites connector`+
+   (r.box_file_id?` · <a href="https://app.box.com/file/${encodeURIComponent(r.box_file_id)}" target="_blank" rel="noopener">open in Box ↗</a>`:'')
   :'🧲 Pinned to the fridge (local disk — Box not wired yet)';
  el.innerHTML=`🧾 <b>Filing receipt</b><br>${where}<br>`+
   `File: <b>${esc(r.name)}</b> · ${r.bytes} bytes<br>`+
@@ -422,11 +451,21 @@ async function fileLedger(){
  say(r.grandma,false);return r;
 }
 document.getElementById('file').onclick=fileLedger;
+async function resetLedger(){
+ const r=await(await fetch('/api/reset',{method:'POST'})).json();
+ if(r.state)render(r.state);
+ say(r.grandma,false);return r;
+}
+document.getElementById('reset').onclick=async()=>{
+ if(confirm('Unravel the whole sweater? This clears every entry and filing receipt.'))
+  await resetLedger();
+};
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 document.getElementById('demo').onclick=async()=>{
  const btn=document.getElementById('demo');btn.disabled=true;
  try{
-  say('Watch, dear. Coffee, ramen, rent — then you bust the coffee budget and I file it all in Box.',false);
+  await resetLedger();  // clean demo state: never pile onto old entries
+  say('Fresh sweater, dear. Coffee, ramen, rent — then you bust the coffee budget and I file it all in Box.',false);
   await sleep(900);
   for(const note of ['coffee 4.50','ramen 12','rent 900','coffee 100']){
    await addNote(note);await sleep(1100);
@@ -469,6 +508,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(add_entry(str(note)[:200]))
             elif self.path == "/api/file":
                 self._json(file_to_box())
+            elif self.path == "/api/reset":
+                self._json(reset_ledger())
             else:
                 self._json({"ok": False}, 404)
         except Exception as exc:  # grandma reports, never crashes the sweater
