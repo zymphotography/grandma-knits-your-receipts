@@ -14,7 +14,9 @@ Ugliest Sweater Award, with the Box partner prize in the other hand.
 - She remembers everything in SQLite on the Sprite's persistent disk — the
   Sprite sleeps when nobody's home and wakes up remembering every stitch.
 - Bust a category budget and she scolds you. Grandmas notice.
-- One click files the monthly ledger into **Box** through a **Sprites
+- **One-click demo** runs the whole loop hands-free: coffee, ramen, rent,
+  a busted coffee budget (scolding included), then filing to Box.
+- One click files the ledger into **Box** through a **Sprites
   connector**: the gateway attaches the Box credential outside the Sprite, so
   no token ever lives on the machine. Prompt-inject grandma all you like —
   there is no key on the box to leak.

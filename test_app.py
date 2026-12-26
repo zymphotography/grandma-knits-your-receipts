@@ -11,6 +11,17 @@ def test_parse():
     assert app.parse_entry("房租 900") == (900.0, "rent")
     assert app.parse_entry("mystery thing 13.37") == (13.37, "other")
     assert app.parse_entry("no amount here") is None
+    # Review fixes: count is not the amount; $/decimal wins; commas ok.
+    assert app.parse_entry("2 coffees 9") == (9.0, "coffee")
+    assert app.parse_entry("coffee $4.50 for 2") == (4.5, "coffee")
+    assert app.parse_entry("rent 1,200") == (1200.0, "rent")
+
+
+def test_page_safety_and_demo():
+    assert "esc(r.note)" in app.PAGE  # recent notes are HTML-escaped (XSS)
+    assert "1 stitch" in app.PAGE  # singular grammar
+    assert "One-click demo" in app.PAGE
+    assert "sweaterSvg" in app.PAGE  # real sweater silhouette, not card wall
 
 
 def test_add_and_state():
@@ -33,5 +44,5 @@ def test_ledger_and_local_file():
 
 
 if __name__ == "__main__":
-    test_parse(); test_add_and_state(); test_ledger_and_local_file()
+    test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
     print("ALL TESTS PASS")

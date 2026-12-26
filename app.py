@@ -47,7 +47,7 @@ PATCH_COLORS = {
     "fun": ("#ef476f", "#06d6a0"), "gear": ("#118ab2", "#ffd166"),
     "bills": ("#8338ec", "#ffbe0b"), "other": ("#3a0ca3", "#f72585"),
 }
-AMOUNT_RE = re.compile(r"(\d+(?:\.\d{1,2})?)")
+AMOUNT_RE = re.compile(r"(\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)")
 
 
 def db():
@@ -59,16 +59,31 @@ def db():
 
 
 def parse_entry(text):
-    """'coffee 4.50 with Sam' -> (4.5, 'coffee'). None if no amount found."""
-    m = AMOUNT_RE.search(text)
-    if not m:
+    """'coffee 4.50 with Sam' -> (4.5, 'coffee'). None if no amount found.
+
+    Amount picking (review fix): '2 coffees 9' must read 9, not the count 2.
+    Prefer a $-marked or decimal amount; else the first number after the
+    category word; else the last number in the note.
+    """
+    matches = list(AMOUNT_RE.finditer(text))
+    if not matches:
         return None
-    amount = float(m.group(1))
     low = text.lower()
-    for cat, words in CATEGORIES:
-        if any(w in low for w in words):
-            return amount, cat
-    return amount, "other"
+    cat, cat_pos = "other", None
+    for name, words in CATEGORIES:
+        hits = [low.find(w) for w in words if w in low]
+        if hits:
+            cat, cat_pos = name, min(hits)
+            break
+    marked = [m for m in matches if m.group(1) or "." in m.group(2)]
+    if marked:
+        chosen = marked[-1]
+    elif cat_pos is not None:
+        after = [m for m in matches if m.start() > cat_pos]
+        chosen = after[0] if after else matches[-1]
+    else:
+        chosen = matches[-1]
+    return float(chosen.group(2).replace(",", "")), cat
 
 
 def add_entry(text):
@@ -157,57 +172,138 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  main{max-width:860px;margin:0 auto;padding:24px 16px 48px}
  h1{font-size:clamp(28px,6vw,52px);text-shadow:3px 3px 0 #ff2e88,-2px -2px 0 #00b4d8;margin:8px 0}
  .sub{font-style:italic;opacity:.92}
- #sweater{background:#8c1d40;border:6px dashed #ffd23f;border-radius:28px;padding:18px;min-height:220px;
-   display:flex;flex-wrap:wrap;gap:12px;align-content:flex-start;box-shadow:0 10px 0 #3d0c1e}
- .patch{border:4px dotted #fff;border-radius:14px;padding:12px 14px;min-width:128px;transform:rotate(-2deg)}
- .patch:nth-child(even){transform:rotate(2.5deg)}
- .patch b{font-size:20px;text-transform:uppercase;letter-spacing:1px}
- .patch .amt{font-size:26px;font-weight:bold}
- .over{outline:5px solid #ff0000}
+ #sweater{filter:drop-shadow(0 14px 0 rgba(61,12,30,.55))}
+ #sweater svg{width:100%;height:auto;display:block}
+ .patch{animation:knit .5s ease-out}
+ @keyframes knit{from{opacity:0}to{opacity:1}}
  form{display:flex;gap:10px;margin:20px 0;flex-wrap:wrap}
  input{flex:1;min-width:220px;font-size:20px;padding:14px;border-radius:12px;border:4px solid #ffd23f}
  button{font-size:19px;padding:14px 20px;border-radius:12px;border:0;background:#ffd23f;color:#5b2333;
    font-weight:bold;cursor:pointer;box-shadow:0 5px 0 #b8860b}
  button:active{transform:translateY(4px);box-shadow:none}
+ button:disabled{opacity:.55;cursor:wait}
+ #demo{background:#06d6a0;box-shadow:0 5px 0 #048a66}
  #grandma{background:#fff8e7;color:#5b2333;border-radius:16px;padding:16px 18px;font-size:20px;min-height:30px}
+ #grandma.scolding{background:#ffe3e3;outline:4px solid #ff0000}
  #recent{font-size:15px;opacity:.95;line-height:1.7}
  .total{font-size:24px;margin:14px 0}
+ .row{display:flex;gap:10px;flex-wrap:wrap}
 </style></head><body><main>
 <h1>🧶 Grandma Knits Your Receipts</h1>
 <p class="sub">A personal ledger agent living on a Fly Sprite. Tell grandma what you spent —
-she knits it into the ugliest sweater on the internet and files the ledger in Box
+she knits it into the ugliest Christmas sweater on the internet and files the ledger in Box
 through a Sprites connector. The Box key never touches this machine.</p>
 <div id="sweater"></div>
 <div class="total" id="total"></div>
 <form id="f"><input id="note" placeholder="coffee 4.50 · rent 900 · ramen 12" autocomplete="off">
 <button>Knit it</button></form>
 <div id="grandma">Come in, dear. What did you buy?</div>
-<p><button id="file">📦 File the ledger in Box</button></p>
+<p class="row"><button id="demo">▶ One-click demo</button>
+<button id="file">📦 File the ledger in Box</button></p>
 <div id="recent"></div>
 <script>
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Patch slots on the sweater: chest, belly, sleeves, hem. Bigger spend = bigger patch.
+const SLOTS=[[400,255],[292,392],[508,392],[400,498],[205,318],[595,318],[292,545],[508,545]];
+function patchSvg(p,i){
+ const [cx,cy]=SLOTS[i%SLOTS.length];
+ const w=Math.min(168,108+Math.sqrt(p.total)*3.4), h=Math.min(100,64+Math.sqrt(p.total)*2);
+ const rot=(i%2?2.5:-2)+(p.over?4:0);
+ const stitches=p.count===1?'1 stitch':p.count+' stitches';
+ const fs=Math.min(1,h/100);
+ return `<g class="patch" transform="rotate(${rot} ${cx} ${cy})">
+  <rect x="${cx-w/2}" y="${cy-h/2}" width="${w}" height="${h}" rx="14"
+   fill="${esc(p.colors[0])}" stroke="${p.over?'#ff0000':'#fff8e7'}" stroke-width="${p.over?6:4}" stroke-dasharray="7 5"/>
+  <text x="${cx}" y="${cy-h/2+24*fs+4}" text-anchor="middle" font-size="${19*fs}" font-weight="bold"
+   letter-spacing="1" fill="${esc(p.colors[1])}">${esc(p.category.toUpperCase())}</text>
+  <text x="${cx}" y="${cy+10*fs}" text-anchor="middle" font-size="${27*fs}" font-weight="bold"
+   fill="${esc(p.colors[1])}">${p.total.toFixed(2)}</text>
+  <text x="${cx}" y="${cy+h/2-8}" text-anchor="middle" font-size="${13.5*fs}"
+   fill="${esc(p.colors[1])}">${stitches} · budget ${p.budget}${p.over?' · OVER!':''}</text></g>`;
+}
+function sweaterSvg(patches){
+ const body='M262,138 L538,138 L556,592 L244,592 Z';
+ const sleeveL='M268,150 L104,308 L178,388 L262,300 Z';
+ const sleeveR='M532,150 L696,308 L622,388 L538,300 Z';
+ const snow=[150,250,350,450,550,650].map(x=>
+  `<text x="${x}" y="196" font-size="26" text-anchor="middle" fill="#fff8e7">❄</text>`).join('');
+ const poms=[270,330,390,450,510].map((x,i)=>
+  `<circle cx="${x}" cy="606" r="13" fill="${['#ff2e88','#ffd23f','#06d6a0','#00b4d8','#ff5d00'][i]}"/>`).join('');
+ return `<svg viewBox="0 0 800 640" role="img" aria-label="Ugly Christmas sweater with spending patches">
+ <defs><pattern id="knit" width="26" height="18" patternUnits="userSpaceOnUse">
+  <path d="M2,3 L13,15 L24,3" fill="none" stroke="rgba(255,248,231,.28)" stroke-width="3"/></pattern></defs>
+ <path d="${sleeveL}" fill="#0a7d42"/><path d="${sleeveR}" fill="#0a7d42"/>
+ <path d="${body}" fill="#8c1d40"/>
+ <path d="${sleeveL}" fill="url(#knit)"/><path d="${sleeveR}" fill="url(#knit)"/>
+ <path d="${body}" fill="url(#knit)"/>
+ <rect x="118" y="322" width="86" height="34" rx="8" transform="rotate(44 161 339)" fill="#ffd23f"/>
+ <rect x="596" y="322" width="86" height="34" rx="8" transform="rotate(-44 639 339)" fill="#ffd23f"/>
+ <rect x="246" y="540" width="308" height="52" fill="#0a7d42"/>
+ <rect x="246" y="540" width="308" height="52" fill="url(#knit)"/>
+ <path d="M246,566 L286,540 L326,566 L366,540 L406,566 L446,540 L486,566 L526,540 L554,558"
+  fill="none" stroke="#ffd23f" stroke-width="6"/>
+ ${snow}
+ <polygon points="400,158 376,196 424,196" fill="#06d6a0"/>
+ <polygon points="400,178 368,222 432,222" fill="#0a7d42"/>
+ <circle cx="400" cy="152" r="8" fill="#ffd23f"/>
+ <ellipse cx="400" cy="132" rx="92" ry="40" fill="#5b2333"/>
+ <ellipse cx="400" cy="126" rx="92" ry="40" fill="none" stroke="#ffd23f" stroke-width="10" stroke-dasharray="9 6"/>
+ <ellipse cx="400" cy="126" rx="64" ry="26" fill="#3d0c1e"/>
+ ${patches.length?patches.map(patchSvg).join('')
+  :'<text x="400" y="400" text-anchor="middle" font-size="24" fill="#fff8e7">No patches yet. Spend something, dear.</text>'}
+ ${poms}</svg>`;
+}
 async function refresh(){const s=await(await fetch('/api/state')).json();render(s)}
 function render(s){
- document.getElementById('sweater').innerHTML=s.patches.length?s.patches.map(p=>
-  `<div class="patch ${p.over?'over':''}" style="background:${p.colors[0]};color:${p.colors[1]}">
-   <b>${p.category}</b><div class="amt">${p.total.toFixed(2)}</div>
-   <div>${p.count} stitches · budget ${p.budget}${p.over?' · OVER!':''}</div></div>`).join('')
-  :'<p>No patches yet. Spend something, dear.</p>';
+ document.getElementById('sweater').innerHTML=sweaterSvg(s.patches);
  document.getElementById('total').textContent='Sweater total: '+s.grand_total.toFixed(2)+
   (s.box_configured?' · Box connector: wired':' · Box connector: not wired yet (demo mode)');
  document.getElementById('recent').innerHTML=s.recent.map(r=>
-  `🧵 ${r.note} — <b>${r.amount.toFixed(2)}</b> (${r.category})`).join('<br>');
+  `🧵 ${esc(r.note)} — <b>${r.amount.toFixed(2)}</b> (${esc(r.category)})`).join('<br>');
+ // Grandma scolds in sync: if any patch is over budget, she says so on load too.
+ const over=s.patches.filter(p=>p.over).sort((a,b)=>b.total/b.budget-a.total/a.budget)[0];
+ const g=document.getElementById('grandma');
+ if(over&&!g.dataset.fresh){
+  g.textContent=`👵 Another ${over.category} patch?! That's ${over.total.toFixed(2)} this month, over your ${over.budget} budget. This sweater is getting uglier and so is your bank account.`;
+  g.classList.add('scolding');
+ }else if(!over){g.classList.remove('scolding');}
+}
+function say(msg,scolding){
+ const g=document.getElementById('grandma');
+ g.textContent='👵 '+msg;g.dataset.fresh='1';
+ g.classList.toggle('scolding',!!scolding);
+ setTimeout(()=>delete g.dataset.fresh,4000);
+}
+async function addNote(note){
+ const r=await(await fetch('/api/add',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({note})})).json();
+ if(r.state)render(r.state);
+ say(r.grandma,r.state&&r.state.patches.some(p=>p.over));
+ return r;
 }
 document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  const note=document.getElementById('note').value;if(!note)return;
- const r=await(await fetch('/api/add',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({note})})).json();
- document.getElementById('grandma').textContent='👵 '+r.grandma;
- document.getElementById('note').value='';if(r.state)render(r.state);};
-document.getElementById('file').onclick=async()=>{
+ await addNote(note);document.getElementById('note').value='';};
+async function fileLedger(){
  const r=await(await fetch('/api/file',{method:'POST'})).json();
- document.getElementById('grandma').textContent='👵 '+r.grandma;};
+ say(r.grandma,false);return r;
+}
+document.getElementById('file').onclick=fileLedger;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+document.getElementById('demo').onclick=async()=>{
+ const btn=document.getElementById('demo');btn.disabled=true;
+ try{
+  say('Watch, dear. Coffee, ramen, rent — then you bust the coffee budget and I file it all in Box.',false);
+  await sleep(900);
+  for(const note of ['coffee 4.50','ramen 12','rent 900','coffee 100']){
+   await addNote(note);await sleep(1100);
+  }
+  await fileLedger();
+ }finally{btn.disabled=false;}
+};
 refresh();
 </script></main></body></html>"""
+
 
 
 class Handler(BaseHTTPRequestHandler):
