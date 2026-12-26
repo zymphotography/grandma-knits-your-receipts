@@ -28,6 +28,8 @@ def test_page_safety_and_demo():
     assert "YOU BROKE THE SWEATER" in app.PAGE
     assert "Reset ledger" in app.PAGE and "/api/reset" in app.PAGE  # round 4 clean demo
     assert "app.box.com/file/" in app.PAGE  # clickable Box receipt link
+    assert "Restore from Box" in app.PAGE and "/api/restore" in app.PAGE  # round 5
+    assert "Share sweater image" in app.PAGE and "/api/share.svg" in app.PAGE
 
 
 def test_add_and_state():
@@ -84,6 +86,43 @@ def test_box_retry_once_on_500():
     assert app.last_filing()["box_url"] == "https://app.box.com/file/42"
 
 
+def test_restore_from_box_and_share():
+    import io
+    import json as _json
+    # Round 5: ledger carries machine-readable entries; Box read-back re-knits.
+    app.reset_ledger()
+    app.add_entry("coffee 4.50"); app.add_entry("rent 900")
+    saved = app.ledger_text()
+    assert "ENTRIES_JSON" in saved
+    assert len(app.parse_ledger_entries(saved)) == 2
+
+    class Resp(io.BytesIO):
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_box(req, timeout=30):
+        if req.full_url.endswith("/2.0/files/42/content"):
+            return Resp(saved.encode())
+        raise AssertionError(req.full_url)
+
+    old_url, old_open = app.BOX_GATEWAY_URL, app.urllib.request.urlopen
+    app.BOX_GATEWAY_URL = "http://sprite.internal/v1/gateway/box/test"
+    app.urllib.request.urlopen = fake_box
+    try:
+        with app.db() as conn:  # pretend a filing exists, then wipe entries
+            conn.execute("INSERT INTO filings (ts,name,filed,box_file_id,bytes,entries,grand_total,verdict)"
+                         " VALUES ('t','n','box','42',1,2,904.5,'v')")
+            conn.execute("DELETE FROM entries")
+        r = app.restore_from_box()
+    finally:
+        app.BOX_GATEWAY_URL, app.urllib.request.urlopen = old_url, old_open
+    assert r["ok"] and r["restored"] == 2
+    assert app.sweater_state()["grand_total"] == 904.5
+    svg = app.share_svg()
+    assert svg.startswith("<svg") and "COFFEE" in svg and "904.50" in svg
+    assert "Grandma Knits" in svg
+
+
 def test_reset_clears_everything():
     assert app.sweater_state()["grand_total"] > 0
     r = app.reset_ledger()
@@ -93,5 +132,5 @@ def test_reset_clears_everything():
 
 if __name__ == "__main__":
     test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
-    test_box_retry_once_on_500(); test_reset_clears_everything()
+    test_box_retry_once_on_500(); test_restore_from_box_and_share(); test_reset_clears_everything()
     print("ALL TESTS PASS")

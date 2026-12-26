@@ -184,7 +184,120 @@ def ledger_text():
     lines += ["", f"GRAND TOTAL {state['grand_total']:.2f}", "", "Recent stitches:"]
     lines += [f"  {r['ts']}  {r['category']:<10} {r['amount']:>8.2f}  {r['note']}"
               for r in state["recent"]]
+    # Machine-readable block so Restore-from-Box can re-knit the exact sweater.
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT ts, note, category, amount FROM entries ORDER BY id").fetchall()
+    lines += ["", "ENTRIES_JSON " + json.dumps(
+        [{"ts": ts, "note": note, "category": c, "amount": a} for ts, note, c, a in rows])]
     return "\n".join(lines) + "\n"
+
+
+def _box_get(path):
+    """GET through the Box gateway, retrying once on 5xx (same as upload)."""
+    for attempt in (1, 2):
+        req = urllib.request.Request(f"{BOX_GATEWAY_URL}{path}", method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or attempt == 2:
+                raise
+            time.sleep(1)
+
+
+def parse_ledger_entries(text):
+    """Entries from a filed ledger: ENTRIES_JSON block, else stitch lines."""
+    for line in text.splitlines():
+        if line.startswith("ENTRIES_JSON "):
+            return json.loads(line[len("ENTRIES_JSON "):])
+    entries = []
+    for line in text.splitlines():
+        m = re.match(r"\s*(\S+)\s+(\w+)\s+([\d.]+)\s+(.*)", line)
+        if m and m.group(2) in BUDGETS:
+            entries.append({"ts": m.group(1), "category": m.group(2),
+                            "amount": float(m.group(3)), "note": m.group(4)})
+    return entries
+
+
+def restore_from_box():
+    """Box as memory, not just archive (6.3 round 5): download the most
+    recent filed ledger through the connector and re-knit the sweater."""
+    if not BOX_GATEWAY_URL:
+        return {"ok": False, "grandma": "No Box connector wired, dear. Nothing to restore from."}
+    filing = last_filing()
+    file_id = filing["box_file_id"] if filing else None
+    if not file_id:  # fresh Sprite: find newest grandmas-ledger in Box root
+        listing = json.loads(_box_get("/2.0/folders/0/items?limit=100"))
+        ledgers = [e for e in listing.get("entries", [])
+                   if e.get("name", "").startswith("grandmas-ledger-")]
+        if not ledgers:
+            return {"ok": False, "grandma": "Box is empty, dear. File a ledger first."}
+        file_id = max(ledgers, key=lambda e: e["name"])["id"]
+    text = None
+    for path in (f"/2.0/files/{file_id}/content", f"/files/{file_id}/content"):
+        try:
+            text = _box_get(path).decode("utf-8", "replace")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+    if text is None:
+        return {"ok": False, "grandma": "Box wouldn't hand the ledger back, dear."}
+    entries = parse_ledger_entries(text)
+    with db() as conn:
+        conn.execute("DELETE FROM entries")
+        conn.executemany(
+            "INSERT INTO entries (ts, note, category, amount) VALUES (?,?,?,?)",
+            [(e["ts"], e["note"], e["category"], e["amount"]) for e in entries])
+    state = sweater_state()
+    return {"ok": True, "restored": len(entries), "state": state,
+            "grandma": (f"Fetched it back from Box and re-knitted {len(entries)} stitches, "
+                        f"total {state['grand_total']:.2f}. Box remembers, dear.")}
+
+
+def share_svg():
+    """Standalone shareable sweater card (SVG) with grandma's verdict."""
+    import html as _html
+    state = sweater_state()
+    over = [p for p in state["patches"] if p["over"]]
+    verdict = (DISASTER_LINE if over else
+               "Hideous sweater, respectable books." if state["patches"]
+               else "A blank sweater, dear. Spend something.")
+    slots = [(400, 255), (292, 392), (508, 392), (400, 498),
+             (205, 318), (595, 318), (292, 545), (508, 545)]
+    patches = ""
+    for i, p in enumerate(state["patches"]):
+        cx, cy = slots[i % len(slots)]
+        w = min(176, 112 + p["total"] ** 0.5 * 3.4)
+        h = min(104, 68 + p["total"] ** 0.5 * 2)
+        rot = [-7, 5.5, -4, 8, -6, 4.5, -8, 6][i % 8] + (3 if p["over"] else 0)
+        bg, fg = p["colors"]
+        patches += (
+            f'<g transform="rotate({rot} {cx} {cy})">'
+            f'<rect x="{cx-w/2:.0f}" y="{cy-h/2:.0f}" width="{w:.0f}" height="{h:.0f}" rx="16" '
+            f'fill="{bg}" stroke="{"#ff0000" if p["over"] else "#fff8e7"}" stroke-width="5" stroke-dasharray="9 4"/>'
+            f'<text x="{cx}" y="{cy-8}" text-anchor="middle" font-size="19" font-weight="bold" '
+            f'fill="{fg}">{_html.escape(p["category"].upper())}</text>'
+            f'<text x="{cx}" y="{cy+26}" text-anchor="middle" font-size="32" font-weight="bold" '
+            f'fill="{fg}">{p["total"]:.2f}</text></g>')
+    disaster = ('<text x="400" y="222" text-anchor="middle" font-size="24" font-weight="bold" '
+                'letter-spacing="3" fill="#ffd23f">BUDGET: BROKEN</text>') if over else ""
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" font-family="Georgia,serif">
+<rect width="800" height="800" fill="#5b2333"/>
+<text x="400" y="52" text-anchor="middle" font-size="34" font-weight="bold" fill="#fff8e7">🧶 Grandma Knits Your Receipts</text>
+<g transform="translate(0,60)">
+<path d="M268,150 L104,308 L178,388 L262,300 Z" fill="#0a7d42"/>
+<path d="M532,150 L696,308 L622,388 L538,300 Z" fill="#0a7d42"/>
+<path d="M262,138 L538,138 L556,592 L244,592 Z" fill="#8c1d40"/>
+<rect x="246" y="540" width="308" height="52" fill="#0a7d42"/>
+<ellipse cx="400" cy="126" rx="92" ry="40" fill="none" stroke="#ffd23f" stroke-width="10" stroke-dasharray="9 6"/>
+<ellipse cx="400" cy="126" rx="64" ry="26" fill="#3d0c1e"/>
+{patches}{disaster}</g>
+<text x="400" y="716" text-anchor="middle" font-size="25" font-style="italic" fill="#ffd23f">👵 “{_html.escape(verdict)}”</text>
+<text x="400" y="756" text-anchor="middle" font-size="21" fill="#fff8e7">Sweater total {state["grand_total"]:.2f} · knitted on a Fly Sprite · filed in Box</text>
+</svg>'''
+
 
 
 def file_to_box():
@@ -305,6 +418,8 @@ The Box key never touches this machine.</p>
 <div id="grandma">Come in, dear. What did you buy?</div>
 <p class="row"><button id="demo">▶ One-click demo (fresh sweater)</button>
 <button id="file">📦 File the ledger in Box</button>
+<button id="restore">↩ Restore from Box</button>
+<button id="share">🖼 Share sweater image</button>
 <button id="reset">🧹 Reset ledger</button></p>
 <div id="receipt" role="status"></div>
 <div id="recent"></div>
@@ -451,6 +566,29 @@ async function fileLedger(){
  say(r.grandma,false);return r;
 }
 document.getElementById('file').onclick=fileLedger;
+document.getElementById('restore').onclick=async()=>{
+ const btn=document.getElementById('restore');btn.disabled=true;
+ try{
+  const r=await(await fetch('/api/restore',{method:'POST'})).json();
+  if(r.state)render(r.state);
+  say(r.grandma,r.state&&r.state.patches.some(p=>p.over));
+ }finally{btn.disabled=false;}
+};
+document.getElementById('share').onclick=async()=>{
+ // Download the sweater card as PNG (SVG rendered via canvas), grandma included.
+ const svg=await(await fetch('/api/share.svg')).text();
+ const url=URL.createObjectURL(new Blob([svg],{type:'image/svg+xml'}));
+ const img=new Image();
+ img.onload=()=>{
+  const c=document.createElement('canvas');c.width=1200;c.height=1200;
+  c.getContext('2d').drawImage(img,0,0,1200,1200);
+  const a=document.createElement('a');
+  a.href=c.toDataURL('image/png');a.download='grandmas-ugly-sweater.png';a.click();
+  URL.revokeObjectURL(url);
+  say('There. Frame it, post it, warn your friends.',false);
+ };
+ img.src=url;
+};
 async function resetLedger(){
  const r=await(await fetch('/api/reset',{method:'POST'})).json();
  if(r.state)render(r.state);
@@ -490,6 +628,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/state":
             self._json(sweater_state())
+        elif self.path == "/api/share.svg":
+            body = share_svg().encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+            self.send_header("Content-Disposition",
+                             'attachment; filename="grandmas-ugly-sweater.svg"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/health":
             self._json({"ok": True, "agent": "grandma", "box_configured": bool(BOX_GATEWAY_URL)})
         else:
@@ -510,6 +657,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(file_to_box())
             elif self.path == "/api/reset":
                 self._json(reset_ledger())
+            elif self.path == "/api/restore":
+                self._json(restore_from_box())
             else:
                 self._json({"ok": False}, 404)
         except Exception as exc:  # grandma reports, never crashes the sweater
