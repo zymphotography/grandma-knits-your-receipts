@@ -55,6 +55,10 @@ def db():
     conn.execute(
         "CREATE TABLE IF NOT EXISTS entries ("
         "id INTEGER PRIMARY KEY, ts TEXT, note TEXT, category TEXT, amount REAL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS filings ("
+        "id INTEGER PRIMARY KEY, ts TEXT, name TEXT, filed TEXT, "
+        "box_file_id TEXT, bytes INTEGER, entries INTEGER, grand_total REAL, verdict TEXT)")
     return conn
 
 
@@ -120,7 +124,21 @@ def sweater_state():
             "grand_total": round(sum(totals.values()), 2),
             "recent": [{"ts": ts, "note": note, "category": c, "amount": a}
                        for ts, note, c, a in recent],
-            "box_configured": bool(BOX_GATEWAY_URL)}
+            "box_configured": bool(BOX_GATEWAY_URL),
+            "last_filing": last_filing()}
+
+
+def last_filing():
+    """Most recent Box filing receipt, so the proof survives a page refresh."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT ts, name, filed, box_file_id, bytes, entries, grand_total, verdict "
+            "FROM filings ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        return None
+    keys = ["filed_at", "name", "filed", "box_file_id", "bytes",
+            "entries", "grand_total", "verdict"]
+    return dict(zip(keys, row))
 
 
 def ledger_text():
@@ -143,25 +161,50 @@ def file_to_box():
     """
     name = f"grandmas-ledger-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.txt"
     body = ledger_text().encode()
+    state = sweater_state()
+    over = [p for p in state["patches"] if p["over"]]
+    if over:
+        worst = max(over, key=lambda p: p["total"] / p["budget"])
+        verdict = (f"Filed, but don't think I didn't notice the {worst['category']} patch: "
+                   f"{worst['total']:.2f} against a {worst['budget']} budget. "
+                   "Box has the evidence now, dear.")
+    elif state["patches"]:
+        verdict = ("Filed and tidy. Every patch inside its budget — "
+                   "hideous sweater, respectable books.")
+    else:
+        verdict = "Filed an empty ledger. A blank sweater, dear. Spend something."
+    receipt = {"filed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+               "name": name, "bytes": len(body),
+               "entries": sum(p["count"] for p in state["patches"]),
+               "grand_total": state["grand_total"], "verdict": verdict}
     if not BOX_GATEWAY_URL:
         Path(__file__).with_name(name).write_bytes(body)
-        return {"ok": True, "filed": "local", "name": name,
-                "grandma": "No Box connector wired yet, so I pinned it to the fridge (local disk). "
-                           "Connect Box and I'll file it properly."}
-    boundary = uuid.uuid4().hex
-    attrs = json.dumps({"name": name, "parent": {"id": "0"}})
-    payload = (
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"attributes\"\r\n\r\n{attrs}\r\n"
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
-        f"Content-Type: text/plain\r\n\r\n").encode() + body + f"\r\n--{boundary}--\r\n".encode()
-    req = urllib.request.Request(
-        f"{BOX_GATEWAY_URL}/upload/files/content", data=payload, method="POST",
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        result = json.loads(resp.read())
-    file_id = result["entries"][0]["id"]
-    return {"ok": True, "filed": "box", "name": name, "box_file_id": file_id,
-            "grandma": f"Filed in Box as {name}. The key never touched this Sprite, dear."}
+        receipt.update(filed="local", box_file_id=None)
+        grandma = ("No Box connector wired yet, so I pinned it to the fridge (local disk). "
+                   "Connect Box and I'll file it properly.")
+    else:
+        boundary = uuid.uuid4().hex
+        attrs = json.dumps({"name": name, "parent": {"id": "0"}})
+        payload = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"attributes\"\r\n\r\n{attrs}\r\n"
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
+            f"Content-Type: text/plain\r\n\r\n").encode() + body + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            f"{BOX_GATEWAY_URL}/upload/files/content", data=payload, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read())
+        receipt.update(filed="box", box_file_id=result["entries"][0]["id"])
+        grandma = f"Filed in Box as {name}. The key never touched this Sprite, dear."
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO filings (ts, name, filed, box_file_id, bytes, entries, "
+            "grand_total, verdict) VALUES (?,?,?,?,?,?,?,?)",
+            (receipt["filed_at"], name, receipt["filed"], receipt["box_file_id"],
+             receipt["bytes"], receipt["entries"], receipt["grand_total"], verdict))
+    return {"ok": True, "filed": receipt["filed"], "name": name,
+            "box_file_id": receipt["box_file_id"], "receipt": receipt,
+            "grandma": grandma}
 
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -174,8 +217,7 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .sub{font-style:italic;opacity:.92}
  #sweater{filter:drop-shadow(0 14px 0 rgba(61,12,30,.55))}
  #sweater svg{width:100%;height:auto;display:block}
- .patch{animation:knit .5s ease-out}
- @keyframes knit{from{opacity:0}to{opacity:1}}
+ .patch{}
  form{display:flex;gap:10px;margin:20px 0;flex-wrap:wrap}
  input{flex:1;min-width:220px;font-size:20px;padding:14px;border-radius:12px;border:4px solid #ffd23f}
  button{font-size:19px;padding:14px 20px;border-radius:12px;border:0;background:#ffd23f;color:#5b2333;
@@ -185,6 +227,11 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  #demo{background:#06d6a0;box-shadow:0 5px 0 #048a66}
  #grandma{background:#fff8e7;color:#5b2333;border-radius:16px;padding:16px 18px;font-size:20px;min-height:30px}
  #grandma.scolding{background:#ffe3e3;outline:4px solid #ff0000}
+ #receipt{display:none;background:#fff8e7;color:#5b2333;border:4px dashed #0a7d42;
+   border-radius:14px;padding:14px 18px;margin:16px 0;font-size:16px;line-height:1.65;
+   transform:rotate(-.6deg);box-shadow:0 8px 0 rgba(61,12,30,.45)}
+ #receipt b{font-size:19px}
+ #receipt .verdict{font-style:italic}
  #recent{font-size:15px;opacity:.95;line-height:1.7}
  .total{font-size:24px;margin:14px 0}
  .row{display:flex;gap:10px;flex-wrap:wrap}
@@ -200,6 +247,7 @@ through a Sprites connector. The Box key never touches this machine.</p>
 <div id="grandma">Come in, dear. What did you buy?</div>
 <p class="row"><button id="demo">▶ One-click demo</button>
 <button id="file">📦 File the ledger in Box</button></p>
+<div id="receipt" role="status"></div>
 <div id="recent"></div>
 <script>
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -207,18 +255,30 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 const SLOTS=[[400,255],[292,392],[508,392],[400,498],[205,318],[595,318],[292,545],[508,545]];
 function patchSvg(p,i){
  const [cx,cy]=SLOTS[i%SLOTS.length];
- const w=Math.min(168,108+Math.sqrt(p.total)*3.4), h=Math.min(100,64+Math.sqrt(p.total)*2);
- const rot=(i%2?2.5:-2)+(p.over?4:0);
+ const w=Math.min(176,112+Math.sqrt(p.total)*3.4), h=Math.min(104,68+Math.sqrt(p.total)*2);
+ // Deliberately wonky (review round 2): big tilt, skew, mismatched stitching,
+ // uneven type. Ugly on purpose — taste was not consulted.
+ const rot=[-7,5.5,-4,8,-6,4.5,-8,6][i%8]+(p.over?3:0);
+ const skew=[-4,3,5,-3,4,-5,3,-4][i%8];
  const stitches=p.count===1?'1 stitch':p.count+' stitches';
  const fs=Math.min(1,h/100);
- return `<g class="patch" transform="rotate(${rot} ${cx} ${cy})">
-  <rect x="${cx-w/2}" y="${cy-h/2}" width="${w}" height="${h}" rx="14"
-   fill="${esc(p.colors[0])}" stroke="${p.over?'#ff0000':'#fff8e7'}" stroke-width="${p.over?6:4}" stroke-dasharray="7 5"/>
-  <text x="${cx}" y="${cy-h/2+24*fs+4}" text-anchor="middle" font-size="${19*fs}" font-weight="bold"
-   letter-spacing="1" fill="${esc(p.colors[1])}">${esc(p.category.toUpperCase())}</text>
-  <text x="${cx}" y="${cy+10*fs}" text-anchor="middle" font-size="${27*fs}" font-weight="bold"
+ const catFs=(17+[5,-2,3,6,-3,4][i%6])*fs, amtFs=(30+[4,-5,6,-3,5][i%5])*fs;
+ const dash=['9 4','4 7','12 5 3 5','6 3'][i%4];
+ const x0=cx-w/2,y0=cy-h/2;
+ return `<g class="patch" transform="rotate(${rot} ${cx} ${cy}) skewX(${skew})">
+  <rect x="${x0+5}" y="${y0+6}" width="${w}" height="${h}" rx="6"
+   fill="${esc(p.colors[1])}" opacity=".85" transform="rotate(2.5 ${cx} ${cy})"/>
+  <rect x="${x0}" y="${y0}" width="${w}" height="${h}" rx="16"
+   fill="${esc(p.colors[0])}" stroke="${p.over?'#ff0000':'#fff8e7'}" stroke-width="${p.over?7:4}" stroke-dasharray="${dash}"/>
+  <path d="M${x0+8},${y0+h-4} q14,16 30,10 q-12,10 -26,4" fill="none"
+   stroke="${esc(p.colors[1])}" stroke-width="3.5" stroke-linecap="round"/>
+  <text x="${cx+(i%2?5:-5)}" y="${cy-h/2+25*fs+4}" text-anchor="middle" font-size="${catFs}" font-weight="bold"
+   letter-spacing="${1+(i%3)}" transform="rotate(${i%2?-2:2} ${cx} ${cy})"
+   fill="${esc(p.colors[1])}">${esc(p.category.toUpperCase())}</text>
+  <text x="${cx+(i%2?-4:4)}" y="${cy+12*fs}" text-anchor="middle" font-size="${amtFs}" font-weight="bold"
+   transform="rotate(${i%2?1.5:-1.5} ${cx} ${cy})"
    fill="${esc(p.colors[1])}">${p.total.toFixed(2)}</text>
-  <text x="${cx}" y="${cy+h/2-8}" text-anchor="middle" font-size="${13.5*fs}"
+  <text x="${cx}" y="${cy+h/2-8}" text-anchor="middle" font-size="${12*fs}"
    fill="${esc(p.colors[1])}">${stitches} · budget ${p.budget}${p.over?' · OVER!':''}</text></g>`;
 }
 function sweaterSvg(patches){
@@ -254,7 +314,20 @@ function sweaterSvg(patches){
  ${poms}</svg>`;
 }
 async function refresh(){const s=await(await fetch('/api/state')).json();render(s)}
+function renderReceipt(r){
+ const el=document.getElementById('receipt');
+ if(!r){el.style.display='none';return;}
+ const where=r.filed==='box'
+  ?`📦 Filed in <b>Box</b> via Sprites connector${r.box_file_id?' · Box file ID '+esc(r.box_file_id):''}`
+  :'🧲 Pinned to the fridge (local disk — Box not wired yet)';
+ el.innerHTML=`🧾 <b>Filing receipt</b><br>${where}<br>`+
+  `File: <b>${esc(r.name)}</b> · ${r.bytes} bytes<br>`+
+  `Filed at: ${esc(r.filed_at)} · ${r.entries} entries · total ${Number(r.grand_total).toFixed(2)}<br>`+
+  `<span class="verdict">👵 “${esc(r.verdict)}”</span>`;
+ el.style.display='block';
+}
 function render(s){
+ renderReceipt(s.last_filing);
  document.getElementById('sweater').innerHTML=sweaterSvg(s.patches);
  document.getElementById('total').textContent='Sweater total: '+s.grand_total.toFixed(2)+
   (s.box_configured?' · Box connector: wired':' · Box connector: not wired yet (demo mode)');
@@ -286,6 +359,7 @@ document.getElementById('f').onsubmit=async e=>{e.preventDefault();
  await addNote(note);document.getElementById('note').value='';};
 async function fileLedger(){
  const r=await(await fetch('/api/file',{method:'POST'})).json();
+ if(r.receipt)renderReceipt(r.receipt);
  say(r.grandma,false);return r;
 }
 document.getElementById('file').onclick=fileLedger;

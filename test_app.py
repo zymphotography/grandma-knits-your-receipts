@@ -22,6 +22,8 @@ def test_page_safety_and_demo():
     assert "1 stitch" in app.PAGE  # singular grammar
     assert "One-click demo" in app.PAGE
     assert "sweaterSvg" in app.PAGE  # real sweater silhouette, not card wall
+    assert "Filing receipt" in app.PAGE  # Box receipt card (Momo round 2)
+    assert "skewX" in app.PAGE  # deliberately wonky patches
 
 
 def test_add_and_state():
@@ -41,6 +43,11 @@ def test_ledger_and_local_file():
     r = app.file_to_box()  # no gateway configured -> local demo filing
     assert r["ok"] and r["filed"] == "local"
     os.unlink(os.path.join(os.path.dirname(app.__file__), r["name"]))
+    # Receipt: name/time/verdict returned and persisted for refresh.
+    rec = r["receipt"]
+    assert rec["name"] == r["name"] and rec["filed_at"] and rec["bytes"] > 0
+    assert "coffee" in rec["verdict"]  # over-budget scolding in the verdict
+    assert app.sweater_state()["last_filing"]["name"] == r["name"]
 
 
 if __name__ == "__main__":
