@@ -286,6 +286,35 @@ def restore_from_box():
                         f"total {state['grand_total']:.2f}. Box remembers, dear.")}
 
 
+def disaster_drill():
+    """'Pretend the Sprite died' (round 6, GLM race): wipe local memory,
+    restore from Box, verify the sweater matches. Box is the ledger's home,
+    not an attachment — this proves it in one click."""
+    before = sweater_state()
+    if not BOX_GATEWAY_URL:
+        return {"ok": False, "grandma": "No Box connector wired, dear. "
+                "Dying now would be permanent. Connect Box first."}
+    if not before["patches"]:
+        return {"ok": False, "grandma": "Nothing knitted yet, dear. "
+                "File a ledger in Box before we fake my death."}
+    with db() as conn:
+        conn.execute("DELETE FROM entries")
+    r = restore_from_box()
+    if not r["ok"]:
+        return r
+    after = r["state"]
+    match = (after["grand_total"] == before["grand_total"]
+             and sum(p["count"] for p in after["patches"])
+             == sum(p["count"] for p in before["patches"]))
+    r["drill"] = {"before_total": before["grand_total"],
+                  "after_total": after["grand_total"], "match": match}
+    r["grandma"] = (f"The Sprite died. Grandma didn't. Re-knitted {r['restored']} "
+                    f"stitches from Box, total {after['grand_total']:.2f} — "
+                    + ("ledger matches, dear. Box remembers everything."
+                       if match else "hmm, totals differ. Box and I will talk."))
+    return r
+
+
 def share_svg():
     """Standalone shareable sweater card (SVG) with grandma's verdict."""
     import html as _html
@@ -476,6 +505,7 @@ The Box key never touches this machine.</p>
 <p class="row"><button id="demo">▶ One-click demo (fresh sweater)</button>
 <button id="file">📦 File the ledger in Box</button>
 <button id="restore">↩ Restore from Box</button>
+<button id="drill">💥 Pretend the Sprite died</button>
 <button id="share">🖼 Share sweater image</button>
 <button id="reset">🧹 Reset ledger</button></p>
 <div id="receipt" role="status"></div>
@@ -636,6 +666,16 @@ document.getElementById('restore').onclick=async()=>{
   say(r.grandma,r.state&&r.state.patches.some(p=>p.over));
  }finally{btn.disabled=false;}
 };
+document.getElementById('drill').onclick=async()=>{
+ if(!confirm('Fake the Sprite dying? Local memory is wiped, then grandma re-knits from Box.'))return;
+ const btn=document.getElementById('drill');btn.disabled=true;
+ try{
+  say('The Sprite is dead, dear. Fetching my memory from Box…',true);
+  const r=await(await fetch('/api/drill',{method:'POST'})).json();
+  if(r.state)render(r.state);
+  say(r.grandma,false);
+ }finally{btn.disabled=false;}
+};
 document.getElementById('share').onclick=async()=>{
  // Download the sweater card as PNG (SVG rendered via canvas), grandma included.
  const svg=await(await fetch('/api/share.svg')).text();
@@ -721,6 +761,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(reset_ledger())
             elif self.path == "/api/restore":
                 self._json(restore_from_box())
+            elif self.path == "/api/drill":
+                self._json(disaster_drill())
             else:
                 self._json({"ok": False}, 404)
         except Exception as exc:  # grandma reports, never crashes the sweater

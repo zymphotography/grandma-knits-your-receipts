@@ -31,6 +31,7 @@ def test_page_safety_and_demo():
     assert "Restore from Box" in app.PAGE and "/api/restore" in app.PAGE  # round 5
     assert "Share sweater image" in app.PAGE and "/api/share.svg" in app.PAGE
     assert "Grandma notices" in app.PAGE and "Ugliest Sweater entry" in app.PAGE  # round 6
+    assert "Pretend the Sprite died" in app.PAGE and "/api/drill" in app.PAGE
 
 
 def test_add_and_state():
@@ -119,9 +120,12 @@ def test_restore_from_box_and_share():
                          " VALUES ('t','n','box','42',1,2,904.5,'v')")
             conn.execute("DELETE FROM entries")
         r = app.restore_from_box()
+        d = app.disaster_drill()  # round 6: wipe + Box restore + match check
     finally:
         app.BOX_GATEWAY_URL, app.urllib.request.urlopen = old_url, old_open
     assert r["ok"] and r["restored"] == 2
+    assert d["ok"] and d["drill"]["match"] is True
+    assert d["drill"]["before_total"] == d["drill"]["after_total"] == 904.5
     assert app.sweater_state()["grand_total"] == 904.5
     svg = app.share_svg()
     assert svg.startswith("<svg") and "COFFEE" in svg and "904.50" in svg
