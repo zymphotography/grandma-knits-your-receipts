@@ -20,6 +20,11 @@ Ugliest Sweater Award, with the Box partner prize in the other hand.
   connector**: the gateway attaches the Box credential outside the Sprite, so
   no token ever lives on the machine. Prompt-inject grandma all you like —
   there is no key on the box to leak.
+- **Grandma notices**: she proactively spots the pattern — which budget is
+  closest to breaking, which category owns the sweater — and the filing
+  puts both the ledger *and* the sweater card into Box, with a receipt
+  linking to each. Box is her memory, not just her archive: one click
+  restores the ledger from Box and re-knits the sweater.
 
 ## Run it
 

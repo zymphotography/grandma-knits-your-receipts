@@ -61,6 +61,11 @@ def db():
         "CREATE TABLE IF NOT EXISTS filings ("
         "id INTEGER PRIMARY KEY, ts TEXT, name TEXT, filed TEXT, "
         "box_file_id TEXT, bytes INTEGER, entries INTEGER, grand_total REAL, verdict TEXT)")
+    # Round 6: the sweater card is filed to Box alongside the ledger.
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(filings)")]
+    for col in ("card_name", "card_box_file_id"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE filings ADD COLUMN {col} TEXT")
     return conn
 
 
@@ -142,6 +147,25 @@ def reset_ledger():
             "state": sweater_state()}
 
 
+def grandma_notices(patches):
+    """Agent, not CRUD (round 6): grandma proactively spots the pattern —
+    closest budget, biggest patch share, stitch count — no model needed."""
+    if not patches:
+        return ["No stitches yet. Grandma is watching the yarn, dear."]
+    total = sum(p["total"] for p in patches) or 1
+    closest = max(patches, key=lambda p: p["total"] / p["budget"])
+    biggest = max(patches, key=lambda p: p["total"])
+    stitches = sum(p["count"] for p in patches)
+    pct = round(100 * closest["total"] / closest["budget"])
+    share = round(100 * biggest["total"] / total)
+    notes = [f"{closest['category']} is at {pct}% of its {closest['budget']} budget"
+             + (" — OVER. The reindeer has opinions." if closest["over"]
+                else ". One more splurge and the reindeer arrives."),
+             f"{biggest['category']} is {share}% of the whole sweater. "
+             f"{stitches} stitch{'es' if stitches != 1 else ''} knitted so far."]
+    return notes
+
+
 def sweater_state():
     with db() as conn:
         rows = conn.execute(
@@ -153,6 +177,7 @@ def sweater_state():
                 "budget": BUDGETS[c], "over": t > BUDGETS[c],
                 "colors": PATCH_COLORS[c]} for c, t, n in sorted(rows)]
     return {"totals": totals, "patches": patches,
+            "notices": grandma_notices(patches),
             "grand_total": round(sum(totals.values()), 2),
             "recent": [{"ts": ts, "note": note, "category": c, "amount": a}
                        for ts, note, c, a in recent],
@@ -164,15 +189,18 @@ def last_filing():
     """Most recent Box filing receipt, so the proof survives a page refresh."""
     with db() as conn:
         row = conn.execute(
-            "SELECT ts, name, filed, box_file_id, bytes, entries, grand_total, verdict "
+            "SELECT ts, name, filed, box_file_id, bytes, entries, grand_total, verdict, "
+            "card_name, card_box_file_id "
             "FROM filings ORDER BY id DESC LIMIT 1").fetchone()
     if not row:
         return None
     keys = ["filed_at", "name", "filed", "box_file_id", "bytes",
-            "entries", "grand_total", "verdict"]
+            "entries", "grand_total", "verdict", "card_name", "card_box_file_id"]
     receipt = dict(zip(keys, row))
     if receipt["box_file_id"]:
         receipt["box_url"] = f"https://app.box.com/file/{receipt['box_file_id']}"
+    if receipt["card_box_file_id"]:
+        receipt["card_box_url"] = f"https://app.box.com/file/{receipt['card_box_file_id']}"
     return receipt
 
 
@@ -181,7 +209,9 @@ def ledger_text():
     lines = ["GRANDMA'S LEDGER — knitted on a Fly Sprite", ""]
     for p in state["patches"]:
         lines.append(f"{p['category']:<10} {p['count']:>3} patches  {p['total']:>9.2f} / budget {p['budget']}")
-    lines += ["", f"GRAND TOTAL {state['grand_total']:.2f}", "", "Recent stitches:"]
+    lines += ["", f"GRAND TOTAL {state['grand_total']:.2f}", "", "Grandma notices:"]
+    lines += [f"  - {n}" for n in state["notices"]]
+    lines += ["", "Recent stitches:"]
     lines += [f"  {r['ts']}  {r['category']:<10} {r['amount']:>8.2f}  {r['note']}"
               for r in state["recent"]]
     # Machine-readable block so Restore-from-Box can re-knit the exact sweater.
@@ -300,6 +330,28 @@ def share_svg():
 
 
 
+def _box_upload(name, body, content_type):
+    """One upload through the Sprites Box connector; retry once on 5xx
+    (gateway occasionally 500s on first hit, seen live 2026-12-26)."""
+    boundary = uuid.uuid4().hex
+    attrs = json.dumps({"name": name, "parent": {"id": "0"}})
+    payload = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"attributes\"\r\n\r\n{attrs}\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
+        f"Content-Type: {content_type}\r\n\r\n").encode() + body + f"\r\n--{boundary}--\r\n".encode()
+    for attempt in (1, 2):
+        req = urllib.request.Request(
+            f"{BOX_GATEWAY_URL}/upload/files/content", data=payload, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read())["entries"][0]["id"]
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or attempt == 2:
+                raise
+            time.sleep(1)
+
+
 def file_to_box():
     """Upload the ledger through the Sprites Box connector gateway.
 
@@ -325,41 +377,35 @@ def file_to_box():
                "name": name, "bytes": len(body),
                "entries": sum(p["count"] for p in state["patches"]),
                "grand_total": state["grand_total"], "verdict": verdict}
+    # Round 6: Box gets the evidence AND the artwork — ledger + sweater card.
+    card_name = name.replace("grandmas-ledger-", "grandmas-sweater-").replace(".txt", ".svg")
+    receipt.update(card_name=card_name, card_box_file_id=None)
     if not BOX_GATEWAY_URL:
         Path(__file__).with_name(name).write_bytes(body)
+        Path(__file__).with_name(card_name).write_text(share_svg())
         receipt.update(filed="local", box_file_id=None)
         grandma = ("No Box connector wired yet, so I pinned it to the fridge (local disk). "
                    "Connect Box and I'll file it properly.")
     else:
-        boundary = uuid.uuid4().hex
-        attrs = json.dumps({"name": name, "parent": {"id": "0"}})
-        payload = (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"attributes\"\r\n\r\n{attrs}\r\n"
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n"
-            f"Content-Type: text/plain\r\n\r\n").encode() + body + f"\r\n--{boundary}--\r\n".encode()
-        # Box gateway occasionally 500s on first hit (seen live 2026-12-26);
-        # retry exactly once on 5xx before giving up.
-        for attempt in (1, 2):
-            req = urllib.request.Request(
-                f"{BOX_GATEWAY_URL}/upload/files/content", data=payload, method="POST",
-                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-            try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    result = json.loads(resp.read())
-                break
-            except urllib.error.HTTPError as exc:
-                if exc.code < 500 or attempt == 2:
-                    raise
-                time.sleep(1)
-        receipt.update(filed="box", box_file_id=result["entries"][0]["id"])
+        receipt.update(filed="box", box_file_id=_box_upload(name, body, "text/plain"))
         receipt["box_url"] = f"https://app.box.com/file/{receipt['box_file_id']}"
-        grandma = f"Filed in Box as {name}. The key never touched this Sprite, dear."
+        try:
+            receipt["card_box_file_id"] = _box_upload(
+                card_name, share_svg().encode(), "image/svg+xml")
+            receipt["card_box_url"] = (
+                f"https://app.box.com/file/{receipt['card_box_file_id']}")
+            grandma = (f"Filed in Box as {name}, sweater card and all. "
+                       "The key never touched this Sprite, dear.")
+        except Exception:  # ledger is filed; card is bonus, never fail the filing
+            grandma = f"Filed in Box as {name}. The key never touched this Sprite, dear."
     with db() as conn:
         conn.execute(
             "INSERT INTO filings (ts, name, filed, box_file_id, bytes, entries, "
-            "grand_total, verdict) VALUES (?,?,?,?,?,?,?,?)",
+            "grand_total, verdict, card_name, card_box_file_id) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (receipt["filed_at"], name, receipt["filed"], receipt["box_file_id"],
-             receipt["bytes"], receipt["entries"], receipt["grand_total"], verdict))
+             receipt["bytes"], receipt["entries"], receipt["grand_total"], verdict,
+             receipt["card_name"], receipt["card_box_file_id"]))
     return {"ok": True, "filed": receipt["filed"], "name": name,
             "box_file_id": receipt["box_file_id"], "receipt": receipt,
             "grandma": grandma}
@@ -388,6 +434,14 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  #receipt a{color:#0a7d42;font-weight:bold}
  #grandma{background:#fff8e7;color:#5b2333;border-radius:16px;padding:16px 18px;font-size:20px;min-height:30px}
  #grandma.scolding{background:#ffe3e3;outline:4px solid #ff0000}
+ .badge{display:inline-block;background:#ffd23f;color:#5b2333;font-weight:bold;
+   padding:4px 12px;border-radius:999px;transform:rotate(-2deg);font-size:14px;
+   box-shadow:0 3px 0 #b8860b;margin:2px 0 6px}
+ .lights{font-size:20px;letter-spacing:10px;text-align:center;margin:2px 0;
+   animation:blink 1.1s steps(2) infinite}
+ @keyframes blink{50%{opacity:.35}}
+ #notices{background:rgba(61,12,30,.55);border:3px dashed #ffd23f;border-radius:14px;
+   padding:10px 16px;font-size:16px;line-height:1.6;margin:10px 0}
  #receipt{display:none;background:#fff8e7;color:#5b2333;border:4px dashed #0a7d42;
    border-radius:14px;padding:14px 18px;margin:16px 0;font-size:16px;line-height:1.65;
    transform:rotate(-.6deg);box-shadow:0 8px 0 rgba(61,12,30,.45)}
@@ -408,10 +462,13 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  }
 </style></head><body><main>
 <h1>🧶 Grandma Knits Your Receipts</h1>
+<span class="badge">🏆 Ugliest Sweater entry · Box partner prize contender</span>
 <p class="sub">A ledger agent living on a Fly Sprite. Tell grandma what you spent — she knits it
 into the ugliest sweater on the internet and files the ledger in Box via a Sprites connector.
 The Box key never touches this machine.</p>
+<div class="lights">🔴🟡🟢🔵🟣🔴🟡🟢🔵🟣🔴🟡🟢</div>
 <div id="sweater"></div>
+<div id="notices"></div>
 <div class="total" id="total"></div>
 <form id="f"><input id="note" placeholder="coffee 4.50 · rent 900 · ramen 12" autocomplete="off">
 <button>Knit it</button></form>
@@ -521,8 +578,11 @@ function renderReceipt(r){
   ?`📦 Filed in <b>Box</b> via Sprites connector`+
    (r.box_file_id?` · <a href="https://app.box.com/file/${encodeURIComponent(r.box_file_id)}" target="_blank" rel="noopener">open in Box ↗</a>`:'')
   :'🧲 Pinned to the fridge (local disk — Box not wired yet)';
+ const card=r.card_box_file_id
+  ?`<br>🖼 Sweater card: <b>${esc(r.card_name)}</b> · <a href="https://app.box.com/file/${encodeURIComponent(r.card_box_file_id)}" target="_blank" rel="noopener">open card in Box ↗</a>`
+  :(r.card_name?`<br>🖼 Sweater card: <b>${esc(r.card_name)}</b>`:'');
  el.innerHTML=`🧾 <b>Filing receipt</b><br>${where}<br>`+
-  `File: <b>${esc(r.name)}</b> · ${r.bytes} bytes<br>`+
+  `File: <b>${esc(r.name)}</b> · ${r.bytes} bytes${card}<br>`+
   `Filed at: ${esc(r.filed_at)} · ${r.entries} entries · total ${Number(r.grand_total).toFixed(2)}<br>`+
   `<span class="verdict">👵 “${esc(r.verdict)}”</span>`;
  el.style.display='block';
@@ -532,6 +592,8 @@ function render(s){
  const sw=document.getElementById('sweater');
  sw.innerHTML=sweaterSvg(s.patches);
  sw.classList.toggle('disaster',s.patches.some(p=>p.over));
+ document.getElementById('notices').innerHTML='👵 <b>Grandma notices:</b><br>'+
+  (s.notices||[]).map(n=>'🧵 '+esc(n)).join('<br>');
  document.getElementById('total').textContent='Sweater total: '+s.grand_total.toFixed(2)+
   (s.box_configured?' · Box connector: wired':' · Box connector: not wired yet (demo mode)');
  document.getElementById('recent').innerHTML=s.recent.map(r=>

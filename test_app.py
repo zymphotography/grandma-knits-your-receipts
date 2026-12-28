@@ -30,6 +30,7 @@ def test_page_safety_and_demo():
     assert "app.box.com/file/" in app.PAGE  # clickable Box receipt link
     assert "Restore from Box" in app.PAGE and "/api/restore" in app.PAGE  # round 5
     assert "Share sweater image" in app.PAGE and "/api/share.svg" in app.PAGE
+    assert "Grandma notices" in app.PAGE and "Ugliest Sweater entry" in app.PAGE  # round 6
 
 
 def test_add_and_state():
@@ -42,6 +43,7 @@ def test_add_and_state():
     state = app.sweater_state()
     assert state["totals"]["coffee"] == 104.5
     assert state["patches"][0]["over"] is True
+    assert any("OVER" in n for n in state["notices"])  # round 6 agent insight
     assert app.add_entry("free hug")["ok"] is False
 
 
@@ -51,6 +53,7 @@ def test_ledger_and_local_file():
     r = app.file_to_box()  # no gateway configured -> local demo filing
     assert r["ok"] and r["filed"] == "local"
     os.unlink(os.path.join(os.path.dirname(app.__file__), r["name"]))
+    os.unlink(os.path.join(os.path.dirname(app.__file__), r["receipt"]["card_name"]))
     # Receipt: name/time/verdict returned and persisted for refresh.
     rec = r["receipt"]
     assert rec["name"] == r["name"] and rec["filed_at"] and rec["bytes"] > 0
@@ -72,7 +75,7 @@ def test_box_retry_once_on_500():
         calls.append(1)
         if len(calls) == 1:
             raise urllib.error.HTTPError(req.full_url, 500, "boom", None, None)
-        return Resp(_json.dumps({"entries": [{"id": "42"}]}).encode())
+        return Resp(_json.dumps({"entries": [{"id": str(40 + len(calls))}]}).encode())
 
     old_url, old_open = app.BOX_GATEWAY_URL, app.urllib.request.urlopen
     app.BOX_GATEWAY_URL = "http://sprite.internal/v1/gateway/box/test"
@@ -81,9 +84,11 @@ def test_box_retry_once_on_500():
         r = app.file_to_box()
     finally:
         app.BOX_GATEWAY_URL, app.urllib.request.urlopen = old_url, old_open
-    assert r["filed"] == "box" and r["box_file_id"] == "42" and len(calls) == 2
+    # Round 6: ledger (500 then ok) + sweater card upload = 3 calls, 2 Box files.
+    assert r["filed"] == "box" and r["box_file_id"] == "42" and len(calls) == 3
     assert r["receipt"]["box_url"] == "https://app.box.com/file/42"
-    assert app.last_filing()["box_url"] == "https://app.box.com/file/42"
+    assert r["receipt"]["card_box_file_id"] == "43"
+    assert app.last_filing()["card_box_url"] == "https://app.box.com/file/43"
 
 
 def test_restore_from_box_and_share():
