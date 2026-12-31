@@ -143,10 +143,23 @@ def test_reset_clears_everything():
     assert r["state"]["patches"] == [] and r["state"]["last_filing"] is None
 
 
-if __name__ == "__main__":
-    test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
-    test_box_retry_once_on_500(); test_restore_from_box_and_share(); test_reset_clears_everything()
-    print("ALL TESTS PASS")
+def test_page_js_parses():
+    # Regression (round 8 live): \' inside the Python """ PAGE string lost
+    # its backslash, so "Grandma's" broke the JS single-quoted string and
+    # the whole script died — no render, no buttons, form refreshed.
+    import re
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    script = re.search(r"<script>(.*)</script>", app.PAGE, re.S).group(1)
+    assert "Grandma's" not in script
+    node = shutil.which("node")
+    if node:
+        with _tf.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+            f.write(script)
+            path = f.name
+        r = subprocess.run([node, "--check", path], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
 
 
 def test_round8_agent_decisions():
@@ -175,3 +188,12 @@ def test_round8_agent_decisions():
     assert "tool calls" in app.PAGE and "30s story" in app.PAGE
     app.reset_ledger()
     assert app.sweater_state()["frozen"] == []
+
+
+if __name__ == "__main__":
+    test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
+    test_box_retry_once_on_500(); test_restore_from_box_and_share(); test_reset_clears_everything()
+    test_round8_agent_decisions(); test_page_js_parses()
+    print("ALL TESTS PASS")
+
+

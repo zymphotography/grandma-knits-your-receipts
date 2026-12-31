@@ -956,7 +956,7 @@ function say(msg,scolding){
 function renderTrace(trace){
  const el=document.getElementById('trace');
  if(!trace||!trace.length){el.style.display='none';return;}
- el.innerHTML='<b>👵 Grandma\'s tool calls:</b><br>'+trace.map(t=>
+ el.innerHTML='<b>👵 Grandma tool calls:</b><br>'+trace.map(t=>
   '→ <span class="tool">'+esc(t.tool)+'</span> '+esc(t.detail)).join('<br>');
  el.style.display='block';
 }
