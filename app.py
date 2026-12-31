@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import contextvars
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,7 +33,7 @@ BOX_GATEWAY_URL = os.environ.get("BOX_GATEWAY_URL", "").rstrip("/")
 
 CATEGORIES = [
     ("coffee", ["coffee", "latte", "espresso", "咖啡"]),
-    ("food", ["lunch", "dinner", "groceries", "ramen", "pizza", "burger", "food", "吃饭", "外卖", "菜"]),
+    ("food", ["uber eats", "doordash", "takeout", "lunch", "dinner", "groceries", "ramen", "pizza", "burger", "food", "吃饭", "外卖", "菜"]),
     ("rent", ["rent", "房租", "房贷"]),
     ("transport", ["bus", "taxi", "uber", "train", "gas", "地铁", "打车", "油"]),
     ("fun", ["game", "movie", "concert", "steam", "游戏", "电影"]),
@@ -44,7 +45,7 @@ BUDGETS = {"coffee": 60, "food": 400, "rent": 1500, "transport": 150,
            "fun": 100, "gear": 200, "bills": 200, "other": 200}
 # Deliberately clashing patch colours. Taste was not consulted.
 PATCH_COLORS = {
-    "coffee": ("#7b2d8b", "#ffd23f"), "food": ("#ff5d00", "#00b4d8"),
+    "coffee": ("#7b2d8b", "#ffd23f"), "food": ("#ff5d00", "#ffffff"),
     "rent": ("#0a7d42", "#ff2e88"), "transport": ("#f4d35e", "#6a0572"),
     "fun": ("#ef476f", "#06d6a0"), "gear": ("#118ab2", "#ffd166"),
     "bills": ("#8338ec", "#ffbe0b"), "other": ("#3a0ca3", "#f72585"),
@@ -52,8 +53,14 @@ PATCH_COLORS = {
 AMOUNT_RE = re.compile(r"(\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)")
 
 
+SESSION = contextvars.ContextVar("grandma_session", default="")
+
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    # Per-judge isolation (Neon round 7): one demo click must not unravel
+    # another visitor's sweater. Cookie session -> own sqlite file.
+    sid = re.sub(r"[^a-zA-Z0-9-]", "", SESSION.get())[:36]
+    path = DB_PATH if not sid else DB_PATH + "." + sid
+    conn = sqlite3.connect(path)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS entries ("
         "id INTEGER PRIMARY KEY, ts TEXT, note TEXT, category TEXT, amount REAL)")
@@ -62,6 +69,9 @@ def db():
         "id INTEGER PRIMARY KEY, ts TEXT, name TEXT, filed TEXT, "
         "box_file_id TEXT, bytes INTEGER, entries INTEGER, grand_total REAL, verdict TEXT)")
     # Round 6: the sweater card is filed to Box alongside the ledger.
+    conn.execute("CREATE TABLE IF NOT EXISTS policy (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS decisions ("
+                 "id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, detail TEXT)")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(filings)")]
     for col in ("card_name", "card_box_file_id"):
         if col not in cols:
@@ -115,25 +125,238 @@ def roast(note, cat, amount):
     return ROASTS[cat].format(amt=f"{amount:.2f}", item=item[:60])
 
 
+# ---------------------------------------------------------------- agent brain
+# Round 8: grandma is an agent, not CRUD. She keeps a policy (budgets she
+# has renegotiated, categories she has frozen), records every decision she
+# makes, and shows her tool-call trace. Brain = local decision engine;
+# if GRANDMA_LLM_URL/KEY/MODEL are set she also asks that model for the
+# roast line (OpenAI-compatible), falling back to rules. Honest either way:
+# the page footer says which brain is running. No key ships in this repo.
+LLM_URL = os.environ.get("GRANDMA_LLM_URL", "").rstrip("/")
+LLM_KEY = os.environ.get("GRANDMA_LLM_KEY", "")
+LLM_MODEL = os.environ.get("GRANDMA_LLM_MODEL", "")
+
+def _policy_get(key, default=None):
+    with db() as conn:
+        row = conn.execute("SELECT value FROM policy WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+def _policy_set(key, value):
+    with db() as conn:
+        if value is None:
+            conn.execute("DELETE FROM policy WHERE key=?", (key,))
+        else:
+            conn.execute("INSERT OR REPLACE INTO policy VALUES (?,?)", (key, str(value)))
+
+def effective_budgets():
+    out = dict(BUDGETS)
+    with db() as conn:
+        for k, v in conn.execute("SELECT key,value FROM policy WHERE key LIKE 'budget:%'"):
+            if k[7:] in out:
+                out[k[7:]] = float(v)
+    return out
+
+def frozen_categories():
+    with db() as conn:
+        return [k[7:] for (k,) in conn.execute(
+            "SELECT key FROM policy WHERE key LIKE 'frozen:%' AND value='1'")]
+
+def decide(kind, detail):
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with db() as conn:
+        conn.execute("INSERT INTO decisions (ts,kind,detail) VALUES (?,?,?)",
+                     (ts, kind, detail))
+    return {"kind": kind, "detail": detail}
+
+def recent_decisions(limit=6):
+    with db() as conn:
+        rows = conn.execute("SELECT ts,kind,detail FROM decisions ORDER BY id DESC LIMIT ?",
+                            (limit,)).fetchall()
+    return [{"ts": t, "kind": k, "detail": d} for t, k, d in rows]
+
+def llm_roast(note, cat, amount):
+    """Optional light-LLM roast. None unless a model endpoint is configured."""
+    if not (LLM_URL and LLM_KEY and LLM_MODEL):
+        return None
+    try:
+        body = json.dumps({"model": LLM_MODEL, "max_tokens": 60, "messages": [
+            {"role": "system", "content": "You are a sarcastic knitting grandma "
+             "auditing a ledger. One short sentence, warm but merciless."},
+            {"role": "user", "content": f"Spent {amount:.2f} on {note} ({cat}). Roast it."}]}).encode()
+        req = urllib.request.Request(LLM_URL + "/chat/completions", data=body,
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {LLM_KEY}"})
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            return json.loads(resp.read())["choices"][0]["message"]["content"].strip()[:220]
+    except Exception:
+        return None
+
+def ugly_score(state):
+    """Certified-ugly rating: patches, clashes, broken budgets, reindeer."""
+    patches = state["patches"]
+    if not patches:
+        return 3.1
+    score = 5.2 + min(2.0, 0.45 * len(patches))
+    score += 0.9 * sum(1 for p in patches if p["over"])
+    score += 0.4 * len(state.get("frozen", []))
+    score += min(0.8, state["grand_total"] / 1500)
+    return round(min(9.9, score), 1)
+
+def handle_command(text):
+    """Negotiation + policy commands. Returns dict or None if not a command.
+
+    Try: 'raise coffee budget to 120' (she counters), 'deal', 
+    'sorry grandma unfreeze coffee', 'freeze fun'.
+    """
+    low = text.lower().strip()
+    trace = [{"tool": "parse_intent", "detail": "checking for a negotiation, dear"}]
+    m = re.search(r"(?:raise|increase|bump|set)\s+(\w+)\s+budget\s+(?:to\s+)?(\d+(?:\.\d+)?)", low)
+    if m and m.group(1) in BUDGETS:
+        cat, want = m.group(1), float(m.group(2))
+        cur = effective_budgets()[cat]
+        if want <= cur:
+            _policy_set(f"budget:{cat}", want)
+            d = decide("budget_set", f"{cat} budget set to {want:.0f} (you asked nicely)")
+            trace.append({"tool": "set_budget", "detail": d["detail"]})
+            return {"ok": True, "trace": trace, "state": sweater_state(),
+                    "grandma": f"Done. {cat} budget is {want:.0f} now. Sensible child."}
+        counter = round(cur + (want - cur) * 0.5)
+        _policy_set(f"counter:{cat}", counter)
+        d = decide("counter_offer", f"you wanted {cat} {want:.0f}; grandma counters {counter:.0f}")
+        trace.append({"tool": "negotiate", "detail": d["detail"]})
+        return {"ok": True, "trace": trace, "state": sweater_state(),
+                "grandma": (f"{want:.0f} for {cat}? Absolutely not. I'll meet you at "
+                            f"{counter:.0f} — say 'deal' and it's knitted into policy.")}
+    if low in ("deal", "ok deal", "accept", "fine, deal", "deal!"):
+        with db() as conn:
+            row = conn.execute("SELECT key,value FROM policy WHERE key LIKE 'counter:%'").fetchall()
+        if not row:
+            return {"ok": True, "trace": trace, "state": sweater_state(),
+                    "grandma": "Deal on what, dear? Ask me to raise a budget first."}
+        cat, counter = row[-1][0][8:], float(row[-1][1])
+        _policy_set(f"budget:{cat}", counter)
+        _policy_set(f"counter:{cat}", None)
+        d = decide("deal_closed", f"{cat} budget renegotiated to {counter:.0f}")
+        trace.append({"tool": "set_budget", "detail": d["detail"]})
+        return {"ok": True, "trace": trace, "state": sweater_state(),
+                "grandma": f"Deal. {cat} budget is {counter:.0f}. Grandma drives a hard bargain."}
+    m = re.search(r"unfreeze\s+(\w+)", low)
+    if m and m.group(1) in BUDGETS:
+        cat = m.group(1)
+        if cat not in frozen_categories():
+            return {"ok": True, "trace": trace, "state": sweater_state(),
+                    "grandma": f"{cat} isn't frozen, dear. Yet."}
+        if "sorry" not in low and "please" not in low:
+            trace.append({"tool": "negotiate", "detail": f"unfreeze {cat} refused: no apology"})
+            return {"ok": True, "trace": trace, "state": sweater_state(),
+                    "grandma": f"No. {cat} stays frozen until I hear a 'sorry' or a 'please', dear."}
+        _policy_set(f"frozen:{cat}", None)
+        budgets = effective_budgets()
+        new_b = max(10, round(budgets[cat] * 0.85))
+        _policy_set(f"budget:{cat}", new_b)
+        d = decide("unfreeze_with_terms",
+                   f"{cat} unfrozen after apology; budget tightened to {new_b:.0f}")
+        trace.append({"tool": "unfreeze", "detail": d["detail"]})
+        return {"ok": True, "trace": trace, "state": sweater_state(),
+                "grandma": (f"Apology accepted. {cat} is unfrozen — but the budget "
+                            f"drops to {new_b:.0f}. Trust is re-knitted slowly.")}
+    m = re.search(r"^freeze\s+(\w+)", low)
+    if m and m.group(1) in BUDGETS:
+        cat = m.group(1)
+        _policy_set(f"frozen:{cat}", "1")
+        d = decide("freeze", f"{cat} frozen at your request")
+        trace.append({"tool": "freeze", "detail": d["detail"]})
+        return {"ok": True, "trace": trace, "state": sweater_state(),
+                "grandma": f"{cat} is frozen. Not one more stitch, dear."}
+    return None
+
+
 def add_entry(text):
+    cmd = handle_command(text)
+    if cmd is not None:
+        return cmd
+    parts = [t.strip() for t in re.split(r"[;；]|,\s+(?=[A-Za-z\u4e00-\u9fff])|\s+and\s+", text) if t.strip()]
+    if len(parts) > 1:
+        results = [add_entry(t) for t in parts]
+        ok = [r for r in results if r.get("ok")]
+        if ok:
+            return {"ok": True, "grandma": " ".join(r["grandma"] for r in ok),
+                    "trace": [t for r in results for t in r.get("trace", [])],
+                    "state": sweater_state()}
     parsed = parse_entry(text)
     if parsed is None:
-        return {"ok": False, "grandma": "No number, no patch. Tell me what it cost, dear."}
+        return {"ok": False, "grandma": "No number, no patch. Tell me what it cost, dear.",
+                "trace": [{"tool": "parse_entry", "detail": "no amount found — refused"}]}
     amount, cat = parsed
+    trace = [{"tool": "parse_entry", "detail": f"amount {amount:.2f}"},
+             {"tool": "classify", "detail": f"category = {cat}"}]
+    if cat in frozen_categories():
+        trace.append({"tool": "check_policy", "detail": f"{cat} is FROZEN — stitch refused"})
+        return {"ok": False, "trace": trace, "state": sweater_state(),
+                "grandma": (f"Absolutely not. {cat} is frozen, dear — I froze it when you "
+                            f"busted the budget. Say 'sorry grandma unfreeze {cat}' "
+                            "and we'll negotiate terms.")}
     ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db() as conn:
         conn.execute("INSERT INTO entries (ts, note, category, amount) VALUES (?,?,?,?)",
                      (ts, text.strip(), cat, amount))
     state = sweater_state()
     total = state["totals"].get(cat, 0)
-    budget = BUDGETS[cat]
+    budget = effective_budgets()[cat]
+    trace.append({"tool": "check_budget",
+                  "detail": f"{cat} {total:.2f} / {budget:.0f} ({round(100*total/budget)}%)"})
+    auto_filed = False
+    actions = []
+    if total > budget and total - amount <= budget:
+        # Grandma acts on her own: freeze the category, claw the overage
+        # back from the fun budget, and file the evidence in Box.
+        _policy_set(f"frozen:{cat}", "1")
+        actions.append(decide("freeze", f"{cat} frozen: {total:.2f} over {budget:.0f} budget"))
+        overage = total - budget
+        if cat != "fun":
+            fun_b = effective_budgets()["fun"]
+            claw = min(overage, max(0, fun_b - 20))
+            if claw >= 1:
+                _policy_set("budget:fun", round(fun_b - claw))
+                actions.append(decide("reallocate",
+                    f"clawed {claw:.0f} from fun budget to cover the {cat} overage"))
+        if BOX_GATEWAY_URL:
+            try:
+                file_to_box()
+                auto_filed = True
+                actions.append(decide("auto_file", "evidence filed in Box before you could hide it"))
+            except Exception:
+                pass
+        for a in actions:
+            trace.append({"tool": "decide:" + a["kind"], "detail": a["detail"]})
+        state = sweater_state()
+    elif total <= budget and total / budget >= 0.8:
+        d = decide("watchlist", f"{cat} at {round(100*total/budget)}% of budget — grandma is watching")
+        trace.append({"tool": "decide:watchlist", "detail": d["detail"]})
+        state = sweater_state()
+    line = llm_roast(text, cat, amount) or roast(text, cat, amount)
     if total > budget:
-        say = (f"{roast(text, cat, amount)} That's {total:.2f} on {cat} this month, "
-               f"over your {budget} budget. {DISASTER_LINE}")
+        say = (f"{line} That's {total:.2f} on {cat} this month, "
+               f"over your {budget:.0f} budget. {DISASTER_LINE} "
+               f"I have frozen {cat}, dear. No more stitches until we negotiate."
+               + (" And I already filed the evidence in Box — before you could hide it."
+                  if auto_filed else ""))
     else:
-        say = (f"Knit. {roast(text, cat, amount)} "
-               f"{cat} {total:.2f} of {budget} this month. Lovely and hideous.")
-    return {"ok": True, "category": cat, "amount": amount, "grandma": say, "state": state}
+        say = (f"Knit. {line} "
+               f"{cat} {total:.2f} of {budget:.0f} this month. Lovely and hideous.")
+    return {"ok": True, "category": cat, "amount": amount, "grandma": say,
+            "trace": trace, "state": state}
+
+
+def undo_last():
+    with db() as conn:
+        row = conn.execute("SELECT id, note FROM entries ORDER BY id DESC LIMIT 1").fetchone()
+        if row:
+            conn.execute("DELETE FROM entries WHERE id=?", (row[0],))
+    if not row:
+        return {"ok": False, "grandma": "Nothing to unravel, dear.", "state": sweater_state()}
+    return {"ok": True, "grandma": f"Unravelled '{row[1]}'. Grandma saw nothing.",
+            "state": sweater_state()}
 
 
 def reset_ledger():
@@ -142,6 +365,8 @@ def reset_ledger():
     with db() as conn:
         conn.execute("DELETE FROM entries")
         conn.execute("DELETE FROM filings")
+        conn.execute("DELETE FROM policy")
+        conn.execute("DELETE FROM decisions")
     return {"ok": True,
             "grandma": "Fresh sweater, dear. Not a stitch on it — yet.",
             "state": sweater_state()}
@@ -173,16 +398,25 @@ def sweater_state():
         recent = conn.execute(
             "SELECT ts, note, category, amount FROM entries ORDER BY id DESC LIMIT 12").fetchall()
     totals = {c: round(t, 2) for c, t, _ in rows}
+    budgets = effective_budgets()
+    frozen = frozen_categories()
     patches = [{"category": c, "total": round(t, 2), "count": n,
-                "budget": BUDGETS[c], "over": t > BUDGETS[c],
+                "budget": budgets[c], "over": t > budgets[c],
+                "frozen": c in frozen,
                 "colors": PATCH_COLORS[c]} for c, t, n in sorted(rows)]
-    return {"totals": totals, "patches": patches,
+    state = {"totals": totals, "patches": patches, "frozen": frozen,
+             "budgets": budgets, "decisions": recent_decisions(),
+             "brain": ("local decision engine + LLM roast (" + LLM_MODEL + ")"
+                       if (LLM_URL and LLM_KEY and LLM_MODEL)
+                       else "local decision engine (no LLM key on this Sprite)"),
             "notices": grandma_notices(patches),
             "grand_total": round(sum(totals.values()), 2),
             "recent": [{"ts": ts, "note": note, "category": c, "amount": a}
                        for ts, note, c, a in recent],
             "box_configured": bool(BOX_GATEWAY_URL),
             "last_filing": last_filing()}
+    state["ugly_score"] = ugly_score(state)
+    return state
 
 
 def last_filing():
@@ -211,6 +445,10 @@ def ledger_text():
         lines.append(f"{p['category']:<10} {p['count']:>3} patches  {p['total']:>9.2f} / budget {p['budget']}")
     lines += ["", f"GRAND TOTAL {state['grand_total']:.2f}", "", "Grandma notices:"]
     lines += [f"  - {n}" for n in state["notices"]]
+    lines += ["", "Grandma's decisions (she acts, not just records):"]
+    lines += [f"  [{d['kind']}] {d['detail']}" for d in state["decisions"]] or ["  - none yet"]
+    if state["frozen"]:
+        lines.append("Frozen categories: " + ", ".join(state["frozen"]))
     lines += ["", "Recent stitches:"]
     lines += [f"  {r['ts']}  {r['category']:<10} {r['amount']:>8.2f}  {r['note']}"
               for r in state["recent"]]
@@ -259,8 +497,10 @@ def restore_from_box():
     file_id = filing["box_file_id"] if filing else None
     if not file_id:  # fresh Sprite: find newest grandmas-ledger in Box root
         listing = json.loads(_box_get("/2.0/folders/0/items?limit=100"))
+        sid = re.sub(r"[^a-zA-Z0-9-]", "", SESSION.get())[:8]
         ledgers = [e for e in listing.get("entries", [])
-                   if e.get("name", "").startswith("grandmas-ledger-")]
+                   if e.get("name", "").startswith("grandmas-ledger-")
+                   and (not sid or f"-{sid}-" in e.get("name", ""))]
         if not ledgers:
             return {"ok": False, "grandma": "Box is empty, dear. File a ledger first."}
         file_id = max(ledgers, key=lambda e: e["name"])["id"]
@@ -297,8 +537,10 @@ def disaster_drill():
     if not before["patches"]:
         return {"ok": False, "grandma": "Nothing knitted yet, dear. "
                 "File a ledger in Box before we fake my death."}
+    filed = file_to_box()  # evidence in Box before the fake death (Claude round 7)
     with db() as conn:
         conn.execute("DELETE FROM entries")
+        conn.execute("DELETE FROM filings")  # truly dead: no local file_id left
     r = restore_from_box()
     if not r["ok"]:
         return r
@@ -306,6 +548,16 @@ def disaster_drill():
     match = (after["grand_total"] == before["grand_total"]
              and sum(p["count"] for p in after["patches"])
              == sum(p["count"] for p in before["patches"]))
+    r["receipt"] = filed.get("receipt")
+    if r["receipt"]:  # re-pin receipt so share card/banner stay truthful post-drill
+        rc = r["receipt"]
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO filings (ts, name, filed, box_file_id, bytes, entries, "
+                "grand_total, verdict, card_name, card_box_file_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (rc["filed_at"], rc["name"], rc["filed"], rc["box_file_id"], rc["bytes"],
+                 rc["entries"], rc["grand_total"], rc["verdict"],
+                 rc.get("card_name"), rc.get("card_box_file_id")))
     r["drill"] = {"before_total": before["grand_total"],
                   "after_total": after["grand_total"], "match": match}
     r["grandma"] = (f"The Sprite died. Grandma didn't. Re-knitted {r['restored']} "
@@ -315,7 +567,7 @@ def disaster_drill():
     return r
 
 
-def share_svg():
+def share_svg(filed_override=None):
     """Standalone shareable sweater card (SVG) with grandma's verdict."""
     import html as _html
     state = sweater_state()
@@ -340,21 +592,42 @@ def share_svg():
             f'fill="{fg}">{_html.escape(p["category"].upper())}</text>'
             f'<text x="{cx}" y="{cy+26}" text-anchor="middle" font-size="32" font-weight="bold" '
             f'fill="{fg}">{p["total"]:.2f}</text></g>')
-    disaster = ('<text x="400" y="222" text-anchor="middle" font-size="24" font-weight="bold" '
+    reindeer = ('<g transform="rotate(-6 400 400)">'
+                '<ellipse cx="400" cy="430" rx="168" ry="96" fill="#a9744f" stroke="#fff8e7" stroke-width="6" stroke-dasharray="11 6"/>'
+                '<ellipse cx="548" cy="318" rx="74" ry="58" fill="#c08a5e" stroke="#fff8e7" stroke-width="6" stroke-dasharray="11 6" transform="rotate(14 548 318)"/>'
+                '<path d="M512,272 q-44,-72 -96,-78 M574,262 q6,-84 52,-112" fill="none" stroke="#ffd23f" stroke-width="11" stroke-linecap="round"/>'
+                '<path d="M300,500 L282,586 M356,518 L350,590 M452,518 L466,588 M508,496 L532,580" fill="none" stroke="#a9744f" stroke-width="26" stroke-linecap="round"/>'
+                '<circle cx="612" cy="348" r="24" fill="#ff0000" stroke="#fff8e7" stroke-width="5"/>'
+                '<path d="M522,302 l22,22 M544,302 l-22,22" stroke="#3d0c1e" stroke-width="8" stroke-linecap="round"/></g>') if over else ""
+    disaster = ('<text x="400" y="572" text-anchor="middle" font-size="24" font-weight="bold" '
                 'letter-spacing="3" fill="#ffd23f">BUDGET: BROKEN</text>') if over else ""
+    filing = last_filing()
+    filed_box = bool(filed_override or (filing and filing["filed"] == "box"))
+    filed_note = "filed in Box" if filed_box else "ready to file in Box"
+    box_line = ("Archived &amp; restorable via Box · Running on Fly Sprite" if filed_box
+                else "Running on Fly Sprite · Box filing ready")
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" font-family="Georgia,serif">
 <rect width="800" height="800" fill="#5b2333"/>
+<defs><pattern id="knit" width="26" height="18" patternUnits="userSpaceOnUse"><path d="M2,3 L13,15 L24,3" fill="none" stroke="rgba(255,248,231,.28)" stroke-width="3"/></pattern></defs>
 <text x="400" y="52" text-anchor="middle" font-size="34" font-weight="bold" fill="#fff8e7">🧶 Grandma Knits Your Receipts</text>
 <g transform="translate(0,60)">
 <path d="M268,150 L104,308 L178,388 L262,300 Z" fill="#0a7d42"/>
-<path d="M532,150 L696,308 L622,388 L538,300 Z" fill="#0a7d42"/>
+<path d="M532,150 L696,308 L622,388 L538,300 Z" fill="#ff2e88"/>
 <path d="M262,138 L538,138 L556,592 L244,592 Z" fill="#8c1d40"/>
+<path d="M268,150 L104,308 L178,388 L262,300 Z" fill="url(#knit)"/><path d="M532,150 L696,308 L622,388 L538,300 Z" fill="url(#knit)"/>
+<path d="M262,138 L538,138 L556,592 L244,592 Z" fill="url(#knit)"/>
+<text x="250" y="196" font-size="26" text-anchor="middle" fill="#fff8e7">❄</text><text x="550" y="196" font-size="26" text-anchor="middle" fill="#fff8e7">❄</text>
 <rect x="246" y="540" width="308" height="52" fill="#0a7d42"/>
+<circle cx="270" cy="606" r="13" fill="#ff2e88"/><circle cx="330" cy="606" r="13" fill="#ffd23f"/><circle cx="390" cy="606" r="13" fill="#06d6a0"/><circle cx="450" cy="606" r="13" fill="#00b4d8"/><circle cx="510" cy="606" r="13" fill="#ff5d00"/>
 <ellipse cx="400" cy="126" rx="92" ry="40" fill="none" stroke="#ffd23f" stroke-width="10" stroke-dasharray="9 6"/>
 <ellipse cx="400" cy="126" rx="64" ry="26" fill="#3d0c1e"/>
-{patches}{disaster}</g>
-<text x="400" y="716" text-anchor="middle" font-size="25" font-style="italic" fill="#ffd23f">👵 “{_html.escape(verdict)}”</text>
-<text x="400" y="756" text-anchor="middle" font-size="21" fill="#fff8e7">Sweater total {state["grand_total"]:.2f} · knitted on a Fly Sprite · filed in Box</text>
+{reindeer}{patches}{disaster}
+<g transform="rotate(-12 590 225)"><rect x="505" y="193" width="170" height="64" rx="10" fill="none" stroke="#ff0000" stroke-width="6"/>
+<text x="590" y="221" text-anchor="middle" font-size="17" font-weight="bold" fill="#ff0000">CERTIFIED UGLY</text>
+<text x="590" y="247" text-anchor="middle" font-size="15" font-weight="bold" fill="#ff0000">{state["ugly_score"]}/10 · NO REFUNDS</text></g></g>
+<text x="400" y="700" text-anchor="middle" font-size="20" font-style="italic" fill="#ffd23f">👵 “{_html.escape(verdict)}”</text>
+<text x="400" y="732" text-anchor="middle" font-size="21" fill="#fff8e7">Sweater total {state["grand_total"]:.2f} · {filed_note}</text>
+<text x="400" y="764" text-anchor="middle" font-size="19" font-weight="bold" fill="#06d6a0">{box_line}</text>
 </svg>'''
 
 
@@ -388,7 +661,16 @@ def file_to_box():
     never sees a token. Box upload path via the gateway is
     upload/files/content with attributes sent before the file part.
     """
-    name = f"grandmas-ledger-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.txt"
+    sid = re.sub(r"[^a-zA-Z0-9-]", "", SESSION.get())[:8]
+    _state0 = sweater_state()
+    _last = last_filing()
+    if (_last and _last["filed"] == "box" and BOX_GATEWAY_URL
+            and _last["entries"] == sum(p["count"] for p in _state0["patches"])
+            and abs(_last["grand_total"] - _state0["grand_total"]) < 0.005):
+        return {"ok": True, "filed": "box", "name": _last["name"],
+                "box_file_id": _last["box_file_id"], "receipt": _last,
+                "grandma": "Already filed in Box, dear. Grandma doesn't knit the same stitch twice."}
+    name = f"grandmas-ledger-{sid + '-' if sid else ''}{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.txt"
     body = ledger_text().encode()
     state = sweater_state()
     over = [p for p in state["patches"] if p["over"]]
@@ -420,7 +702,7 @@ def file_to_box():
         receipt["box_url"] = f"https://app.box.com/file/{receipt['box_file_id']}"
         try:
             receipt["card_box_file_id"] = _box_upload(
-                card_name, share_svg().encode(), "image/svg+xml")
+                card_name, share_svg(filed_override=True).encode(), "image/svg+xml")
             receipt["card_box_url"] = (
                 f"https://app.box.com/file/{receipt['card_box_file_id']}")
             grandma = (f"Filed in Box as {name}, sweater card and all. "
@@ -476,7 +758,15 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
    transform:rotate(-.6deg);box-shadow:0 8px 0 rgba(61,12,30,.45)}
  #receipt b{font-size:19px}
  #receipt .verdict{font-style:italic}
+ #receipt .chain{background:#0a7d42;color:#fff8e7;border-radius:10px;padding:10px 12px;font-weight:bold;line-height:1.55;margin:8px 0}
+ #receipt .chain a{color:#ffd23f}
  #recent{font-size:15px;opacity:.95;line-height:1.7}
+ #trace{display:none;background:#1d1025;border:3px solid #06d6a0;border-radius:14px;
+  padding:12px 16px;font-family:ui-monospace,Menlo,monospace;font-size:14px;line-height:1.75;margin:10px 0}
+ #trace b{color:#06d6a0}
+ #trace .tool{color:#ffd23f}
+ details{margin:10px 0} summary{cursor:pointer;font-size:16px;opacity:.9}
+ #brain{font-size:13px;opacity:.75;text-align:center;margin-top:18px}
  .total{font-size:22px;margin:10px 0;text-align:center}
  .row{display:flex;gap:10px;flex-wrap:wrap}
  @media (max-width:560px){
@@ -502,14 +792,22 @@ The Box key never touches this machine.</p>
 <form id="f"><input id="note" placeholder="coffee 4.50 · rent 900 · ramen 12" autocomplete="off">
 <button>Knit it</button></form>
 <div id="grandma">Come in, dear. What did you buy?</div>
-<p class="row"><button id="demo">▶ One-click demo (fresh sweater)</button>
+<div id="trace" role="status"></div>
+<p class="row"><button id="demo">▶ One-click demo — 30s story</button>
 <button id="file">📦 File the ledger in Box</button>
-<button id="restore">↩ Restore from Box</button>
-<button id="drill">💥 Pretend the Sprite died</button>
+<button id="drill">💥 Pretend the Sprite died</button></p>
+<details><summary>More stitches (restore · share · undo · reset)</summary>
+<p class="row"><button id="restore">↩ Restore from Box</button>
 <button id="share">🖼 Share sweater image</button>
-<button id="reset">🧹 Reset ledger</button></p>
+<button id="undo">↩ Undo last stitch</button>
+<button id="reset">🧹 Reset ledger</button></p></details>
+<p class="sub">Grandma is an agent, not a form: bust a budget and she <b>freezes the
+category</b>, claws the overage back from your fun budget, and files the evidence in
+Box herself. Try negotiating: <i>“raise coffee budget to 120”</i> → she counters →
+say <i>“deal”</i>. Frozen? <i>“sorry grandma unfreeze coffee”</i>.</p>
 <div id="receipt" role="status"></div>
 <div id="recent"></div>
+<div id="brain"></div>
 <script>
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // Patch slots on the sweater: chest, belly, sleeves, hem. Bigger spend = bigger patch.
@@ -540,7 +838,7 @@ function patchSvg(p,i){
    transform="rotate(${i%2?1.5:-1.5} ${cx} ${cy})"
    fill="${esc(p.colors[1])}">${p.total.toFixed(2)}</text>
   <text x="${cx}" y="${cy+h/2-8}" text-anchor="middle" font-size="${12*fs}"
-   fill="${esc(p.colors[1])}">${stitches} · budget ${p.budget}${p.over?' · OVER!':''}</text></g>`;
+   fill="${esc(p.colors[1])}">${stitches} · budget ${p.budget}${p.frozen?' · ❄ FROZEN':p.over?' · OVER!':''}</text></g>`;
 }
 // Disaster transformation (6.3 round 3): bust a budget and a giant crooked
 // reindeer gets knitted across the whole sweater, cuffs unraveling.
@@ -564,7 +862,7 @@ function disasterSvg(){
   <path d="M560,386 q30,16 58,2" fill="none" stroke="#3d0c1e" stroke-width="7" stroke-linecap="round"/>
   <circle cx="330" cy="408" r="15" fill="#ff2e88"/><circle cx="404" cy="452" r="15" fill="#00b4d8"/>
   <circle cx="468" cy="398" r="15" fill="#ffd23f"/><circle cx="366" cy="478" r="13" fill="#06d6a0"/>
-  <text x="400" y="222" text-anchor="middle" font-size="19" font-weight="bold" letter-spacing="3" fill="#ffd23f"
+  <text x="400" y="572" text-anchor="middle" font-size="19" font-weight="bold" letter-spacing="3" fill="#ffd23f"
    stroke="#3d0c1e" stroke-width="1">BUDGET: BROKEN</text></g>`;
 }
 function sweaterSvg(patches){
@@ -578,7 +876,7 @@ function sweaterSvg(patches){
  return `<svg viewBox="0 0 800 640" role="img" aria-label="Ugly Christmas sweater with spending patches">
  <defs><pattern id="knit" width="26" height="18" patternUnits="userSpaceOnUse">
   <path d="M2,3 L13,15 L24,3" fill="none" stroke="rgba(255,248,231,.28)" stroke-width="3"/></pattern></defs>
- <path d="${sleeveL}" fill="#0a7d42"/><path d="${sleeveR}" fill="#0a7d42"/>
+ <path d="${sleeveL}" fill="#0a7d42"/><path d="${sleeveR}" fill="#ff2e88"/>
  <path d="${body}" fill="#8c1d40"/>
  <path d="${sleeveL}" fill="url(#knit)"/><path d="${sleeveR}" fill="url(#knit)"/>
  <path d="${body}" fill="url(#knit)"/>
@@ -595,24 +893,32 @@ function sweaterSvg(patches){
  <ellipse cx="400" cy="132" rx="92" ry="40" fill="#5b2333"/>
  <ellipse cx="400" cy="126" rx="92" ry="40" fill="none" stroke="#ffd23f" stroke-width="10" stroke-dasharray="9 6"/>
  <ellipse cx="400" cy="126" rx="64" ry="26" fill="#3d0c1e"/>
+ ${patches.some(p=>p.over)?disasterSvg():''}
  ${patches.length?patches.map(patchSvg).join('')
   :'<text x="400" y="400" text-anchor="middle" font-size="24" fill="#fff8e7">No patches yet. Spend something, dear.</text>'}
- ${patches.some(p=>p.over)?disasterSvg():''}
  ${poms}</svg>`;
 }
 async function refresh(){const s=await(await fetch('/api/state')).json();render(s)}
+let lastDrill=null;
 function renderReceipt(r){
  const el=document.getElementById('receipt');
  if(!r){el.style.display='none';return;}
+ const boxLink=r.box_file_id?` <a href="https://app.box.com/file/${encodeURIComponent(r.box_file_id)}" target="_blank" rel="noopener">open in Box ↗</a>`:'';
+ const cardLink=r.card_box_file_id?` <a href="https://app.box.com/file/${encodeURIComponent(r.card_box_file_id)}" target="_blank" rel="noopener">open card in Box ↗</a>`:'';
+ let chain='';
+ if(r.filed==='box'){
+  chain=`<div class="chain">🔗 Box evidence chain: ${esc(r.name)}${boxLink}`+
+   (r.card_name?` + ${esc(r.card_name)}${cardLink}`:'')+
+   `<br>→ local memory wiped (Sprite “died”) → restored from Box`+
+   (lastDrill?` · ledger matches ✓ (${Number(lastDrill.before_total).toFixed(2)} = ${Number(lastDrill.after_total).toFixed(2)})`:' · run the drill to prove it')+
+   `</div>`;
+ }
  const where=r.filed==='box'
-  ?`📦 Filed in <b>Box</b> via Sprites connector`+
-   (r.box_file_id?` · <a href="https://app.box.com/file/${encodeURIComponent(r.box_file_id)}" target="_blank" rel="noopener">open in Box ↗</a>`:'')
-  :'🧲 Pinned to the fridge (local disk — Box not wired yet)';
- const card=r.card_box_file_id
-  ?`<br>🖼 Sweater card: <b>${esc(r.card_name)}</b> · <a href="https://app.box.com/file/${encodeURIComponent(r.card_box_file_id)}" target="_blank" rel="noopener">open card in Box ↗</a>`
-  :(r.card_name?`<br>🖼 Sweater card: <b>${esc(r.card_name)}</b>`:'');
- el.innerHTML=`🧾 <b>Filing receipt</b><br>${where}<br>`+
-  `File: <b>${esc(r.name)}</b> · ${r.bytes} bytes${card}<br>`+
+  ?`📦 Filed in <b>Box</b> via Sprites connector · Box connector: wired ✓`
+  :'🧲 Pinned to the fridge (local disk — Box not connected)';
+ el.innerHTML=`🧾 <b>Filing receipt</b><br>${where}${chain}`+
+  `File: <b>${esc(r.name)}</b> · ${r.bytes} bytes`+
+  (r.card_name?`<br>🖼 Sweater card: <b>${esc(r.card_name)}</b>`:'')+`<br>`+
   `Filed at: ${esc(r.filed_at)} · ${r.entries} entries · total ${Number(r.grand_total).toFixed(2)}<br>`+
   `<span class="verdict">👵 “${esc(r.verdict)}”</span>`;
  el.style.display='block';
@@ -623,9 +929,14 @@ function render(s){
  sw.innerHTML=sweaterSvg(s.patches);
  sw.classList.toggle('disaster',s.patches.some(p=>p.over));
  document.getElementById('notices').innerHTML='👵 <b>Grandma notices:</b><br>'+
-  (s.notices||[]).map(n=>'🧵 '+esc(n)).join('<br>');
+  (s.notices||[]).map(n=>'🧵 '+esc(n)).join('<br>')+
+  ((s.decisions&&s.decisions.length)?'<br><b>⚖ Decisions she made herself:</b><br>'+
+   s.decisions.slice(0,4).map(d=>'⚖ ['+esc(d.kind)+'] '+esc(d.detail)).join('<br>'):'');
  document.getElementById('total').textContent='Sweater total: '+s.grand_total.toFixed(2)+
-  (s.box_configured?' · Box connector: wired':' · Box connector: not wired yet (demo mode)');
+  ' · Certified ugly '+(s.ugly_score??'—')+'/10'+
+  (s.box_configured?' · Box connector: wired ✓':' · Box connector: not connected');
+ document.getElementById('brain').textContent='🧠 Brain: '+(s.brain||'')+
+  ' · Ledger home: Box (via Sprites connector, key never on this Sprite)';
  document.getElementById('recent').innerHTML=s.recent.map(r=>
   `🧵 ${esc(r.note)} — <b>${r.amount.toFixed(2)}</b> (${esc(r.category)})`).join('<br>');
  // Grandma scolds in sync: if any patch is over budget, she says so on load too.
@@ -642,10 +953,18 @@ function say(msg,scolding){
  g.classList.toggle('scolding',!!scolding);
  setTimeout(()=>delete g.dataset.fresh,4000);
 }
+function renderTrace(trace){
+ const el=document.getElementById('trace');
+ if(!trace||!trace.length){el.style.display='none';return;}
+ el.innerHTML='<b>👵 Grandma\'s tool calls:</b><br>'+trace.map(t=>
+  '→ <span class="tool">'+esc(t.tool)+'</span> '+esc(t.detail)).join('<br>');
+ el.style.display='block';
+}
 async function addNote(note){
  const r=await(await fetch('/api/add',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({note})})).json();
  if(r.state)render(r.state);
+ renderTrace(r.trace);
  say(r.grandma,r.state&&r.state.patches.some(p=>p.over));
  return r;
 }
@@ -672,7 +991,9 @@ document.getElementById('drill').onclick=async()=>{
  try{
   say('The Sprite is dead, dear. Fetching my memory from Box…',true);
   const r=await(await fetch('/api/drill',{method:'POST'})).json();
+  lastDrill=r.drill||null;
   if(r.state)render(r.state);
+  if(r.receipt)renderReceipt(r.receipt);
   say(r.grandma,false);
  }finally{btn.disabled=false;}
 };
@@ -696,6 +1017,9 @@ async function resetLedger(){
  if(r.state)render(r.state);
  say(r.grandma,false);return r;
 }
+document.getElementById('undo').onclick=async()=>{
+ const r=await(await fetch('/api/undo',{method:'POST'})).json();
+ if(r.state)render(r.state); say(r.grandma,false);};
 document.getElementById('reset').onclick=async()=>{
  if(confirm('Unravel the whole sweater? This clears every entry and filing receipt.'))
   await resetLedger();
@@ -703,14 +1027,33 @@ document.getElementById('reset').onclick=async()=>{
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 document.getElementById('demo').onclick=async()=>{
  const btn=document.getElementById('demo');btn.disabled=true;
+ const cap=t=>say('🎬 '+t,false);
  try{
-  await resetLedger();  // clean demo state: never pile onto old entries
-  say('Fresh sweater, dear. Coffee, ramen, rent — then you bust the coffee budget and I file it all in Box.',false);
-  await sleep(900);
-  for(const note of ['coffee 4.50','ramen 12','rent 900','coffee 100']){
-   await addNote(note);await sleep(1100);
-  }
-  await fileLedger();
+  await resetLedger();
+  cap('Act 1 — a fresh sweater. Watch grandma knit your spending.');
+  await sleep(1000);
+  await addNote('coffee 4.50');await sleep(1300);
+  await addNote('ramen 12');await sleep(1300);
+  await addNote('rent 900');await sleep(1300);
+  cap('Act 2 — you bust the coffee budget. Grandma acts on her own.');
+  await sleep(1100);
+  await addNote('coffee 100');await sleep(2200);
+  cap('Act 3 — coffee is frozen. Try to spend anyway…');
+  await sleep(1100);
+  await addNote('coffee 5');await sleep(2000);
+  cap('Act 4 — negotiate. She counters; you deal.');
+  await sleep(1100);
+  await addNote('raise coffee budget to 160');await sleep(2000);
+  await addNote('deal');await sleep(1600);
+  await addNote('sorry grandma unfreeze coffee');await sleep(1800);
+  cap('Act 5 — evidence into Box, then the Sprite “dies”.');
+  await sleep(1100);
+  await fileLedger();await sleep(1500);
+  const r=await(await fetch('/api/drill',{method:'POST'})).json();
+  lastDrill=r.drill||null;
+  if(r.state)render(r.state);
+  if(r.receipt)renderReceipt(r.receipt);
+  say(r.grandma||'Box remembers, dear.',false);
  }finally{btn.disabled=false;}
 };
 refresh();
@@ -719,15 +1062,23 @@ refresh();
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _session(self):
+        m = re.search(r"grandma_session=([a-zA-Z0-9-]{8,36})", self.headers.get("Cookie", ""))
+        sid = m.group(1) if m else uuid.uuid4().hex
+        SESSION.set(sid)
+        return sid
+
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
+        self.send_header("Set-Cookie", f"grandma_session={SESSION.get()}; Path=/; Max-Age=86400; SameSite=Lax")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
+        self._session()
         if self.path == "/api/state":
             self._json(sweater_state())
         elif self.path == "/api/share.svg":
@@ -750,6 +1101,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_POST(self):
+        self._session()
         try:
             if self.path == "/api/add":
                 length = int(self.headers.get("Content-Length", 0))
@@ -757,6 +1109,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(add_entry(str(note)[:200]))
             elif self.path == "/api/file":
                 self._json(file_to_box())
+            elif self.path == "/api/undo":
+                self._json(undo_last())
             elif self.path == "/api/reset":
                 self._json(reset_ledger())
             elif self.path == "/api/restore":

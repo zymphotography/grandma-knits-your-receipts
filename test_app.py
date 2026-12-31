@@ -107,6 +107,10 @@ def test_restore_from_box_and_share():
         def __exit__(self, *a): return False
 
     def fake_box(req, timeout=30):
+        if req.full_url.endswith("/upload/files/content"):  # drill auto-files first
+            return Resp(b'{"entries":[{"id":"42"}]}')
+        if "/2.0/folders/0/items" in req.full_url:  # filings wiped: list Box root
+            return Resp(b'{"entries":[{"id":"42","name":"grandmas-ledger-20990101-000000.txt"}]}')
         if req.full_url.endswith("/2.0/files/42/content"):
             return Resp(saved.encode())
         raise AssertionError(req.full_url)
@@ -143,3 +147,31 @@ if __name__ == "__main__":
     test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
     test_box_retry_once_on_500(); test_restore_from_box_and_share(); test_reset_clears_everything()
     print("ALL TESTS PASS")
+
+
+def test_round8_agent_decisions():
+    app.reset_ledger()
+    app.add_entry("coffee 4.50")
+    r = app.add_entry("coffee 100")  # bust -> freeze + clawback + trace
+    assert "frozen" in r["grandma"] and r["trace"]
+    assert any(t["tool"].startswith("decide:") for t in r["trace"])
+    st = app.sweater_state()
+    assert "coffee" in st["frozen"] and st["decisions"]
+    assert st["budgets"]["fun"] < app.BUDGETS["fun"]  # clawback
+    assert st["ugly_score"] >= 7
+    blocked = app.add_entry("coffee 5")
+    assert blocked["ok"] is False and "frozen" in blocked["grandma"]
+    # negotiation: counter-offer then deal
+    r = app.add_entry("raise coffee budget to 160")
+    assert "meet you at 110" in r["grandma"]
+    r = app.add_entry("deal")
+    assert app.effective_budgets()["coffee"] == 110
+    # unfreeze needs apology, tightens budget
+    assert "stays frozen" in app.add_entry("unfreeze coffee")["grandma"]
+    r = app.add_entry("sorry grandma unfreeze coffee")
+    assert "unfrozen" in r["grandma"] and "coffee" not in app.frozen_categories()
+    assert app.effective_budgets()["coffee"] < 110
+    assert "CERTIFIED UGLY" in app.share_svg()
+    assert "tool calls" in app.PAGE and "30s story" in app.PAGE
+    app.reset_ledger()
+    assert app.sweater_state()["frozen"] == []
