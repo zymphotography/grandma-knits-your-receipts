@@ -15,6 +15,7 @@ Env:
                    http://sprite.internal/v1/gateway/box/<connection_id>
                    Unset = filing saves locally and says so (demo mode).
 """
+import hashlib
 import json
 import os
 import re
@@ -73,7 +74,7 @@ def db():
     conn.execute("CREATE TABLE IF NOT EXISTS decisions ("
                  "id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, detail TEXT)")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(filings)")]
-    for col in ("card_name", "card_box_file_id"):
+    for col in ("card_name", "card_box_file_id", "content_hash"):
         if col not in cols:
             conn.execute(f"ALTER TABLE filings ADD COLUMN {col} TEXT")
     return conn
@@ -424,12 +425,13 @@ def last_filing():
     with db() as conn:
         row = conn.execute(
             "SELECT ts, name, filed, box_file_id, bytes, entries, grand_total, verdict, "
-            "card_name, card_box_file_id "
+            "card_name, card_box_file_id, content_hash "
             "FROM filings ORDER BY id DESC LIMIT 1").fetchone()
     if not row:
         return None
     keys = ["filed_at", "name", "filed", "box_file_id", "bytes",
-            "entries", "grand_total", "verdict", "card_name", "card_box_file_id"]
+            "entries", "grand_total", "verdict", "card_name", "card_box_file_id",
+            "content_hash"]
     receipt = dict(zip(keys, row))
     if receipt["box_file_id"]:
         receipt["box_url"] = f"https://app.box.com/file/{receipt['box_file_id']}"
@@ -438,26 +440,44 @@ def last_filing():
     return receipt
 
 
+def brain_snapshot():
+    """Grandma's whole brain, machine-readable (round 9): entries, policy
+    (budgets/frozen/counters she negotiated) and every decision she made.
+    Box archives this, so a dead Sprite resurrects the agent, not just
+    the numbers."""
+    with db() as conn:
+        entries = [{"ts": ts, "note": note, "category": c, "amount": a}
+                   for ts, note, c, a in conn.execute(
+                       "SELECT ts, note, category, amount FROM entries ORDER BY id")]
+        policy = dict(conn.execute("SELECT key, value FROM policy ORDER BY key"))
+        decisions = [{"ts": ts, "kind": k, "detail": d}
+                     for ts, k, d in conn.execute(
+                         "SELECT ts, kind, detail FROM decisions ORDER BY id")]
+    return {"entries": entries, "policy": policy, "decisions": decisions}
+
+
 def ledger_text():
     state = sweater_state()
+    brain = brain_snapshot()
     lines = ["GRANDMA'S LEDGER — knitted on a Fly Sprite", ""]
     for p in state["patches"]:
         lines.append(f"{p['category']:<10} {p['count']:>3} patches  {p['total']:>9.2f} / budget {p['budget']}")
     lines += ["", f"GRAND TOTAL {state['grand_total']:.2f}", "", "Grandma notices:"]
     lines += [f"  - {n}" for n in state["notices"]]
     lines += ["", "Grandma's decisions (she acts, not just records):"]
-    lines += [f"  [{d['kind']}] {d['detail']}" for d in state["decisions"]] or ["  - none yet"]
+    lines += [f"  [{d['kind']}] {d['detail']}" for d in brain["decisions"]] or ["  - none yet"]
+    if brain["policy"]:
+        lines += ["", "Grandma's policy (budgets/frozen/counters she set):"]
+        lines += [f"  {k} = {v}" for k, v in brain["policy"].items()]
     if state["frozen"]:
         lines.append("Frozen categories: " + ", ".join(state["frozen"]))
     lines += ["", "Recent stitches:"]
     lines += [f"  {r['ts']}  {r['category']:<10} {r['amount']:>8.2f}  {r['note']}"
               for r in state["recent"]]
-    # Machine-readable block so Restore-from-Box can re-knit the exact sweater.
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT ts, note, category, amount FROM entries ORDER BY id").fetchall()
-    lines += ["", "ENTRIES_JSON " + json.dumps(
-        [{"ts": ts, "note": note, "category": c, "amount": a} for ts, note, c, a in rows])]
+    # Machine-readable blocks so Restore-from-Box re-knits the exact sweater
+    # AND the exact brain. ENTRIES_JSON kept for older filed ledgers.
+    lines += ["", "BRAIN_JSON " + json.dumps(brain),
+              "ENTRIES_JSON " + json.dumps(brain["entries"])]
     return "\n".join(lines) + "\n"
 
 
@@ -472,6 +492,17 @@ def _box_get(path):
             if exc.code < 500 or attempt == 2:
                 raise
             time.sleep(1)
+
+
+def parse_ledger_brain(text):
+    """Whole-brain block from a round-9+ filed ledger, else None."""
+    for line in text.splitlines():
+        if line.startswith("BRAIN_JSON "):
+            brain = json.loads(line[len("BRAIN_JSON "):])
+            return {"entries": brain.get("entries", []),
+                    "policy": brain.get("policy", {}),
+                    "decisions": brain.get("decisions", [])}
+    return None
 
 
 def parse_ledger_entries(text):
@@ -503,7 +534,10 @@ def restore_from_box():
                    and (not sid or f"-{sid}-" in e.get("name", ""))]
         if not ledgers:
             return {"ok": False, "grandma": "Box is empty, dear. File a ledger first."}
-        file_id = max(ledgers, key=lambda e: e["name"])["id"]
+        # Newest filing wins; name carries a microsecond stamp (round 9)
+        # so same-second re-files never tie and resurrect a stale brain.
+        file_id = max(ledgers, key=lambda e: (
+            e.get("modified_at") or e.get("created_at") or "", e["name"]))["id"]
     text = None
     for path in (f"/2.0/files/{file_id}/content", f"/files/{file_id}/content"):
         try:
@@ -514,16 +548,30 @@ def restore_from_box():
                 raise
     if text is None:
         return {"ok": False, "grandma": "Box wouldn't hand the ledger back, dear."}
-    entries = parse_ledger_entries(text)
+    brain = parse_ledger_brain(text)
+    entries = brain["entries"] if brain else parse_ledger_entries(text)
     with db() as conn:
         conn.execute("DELETE FROM entries")
         conn.executemany(
             "INSERT INTO entries (ts, note, category, amount) VALUES (?,?,?,?)",
             [(e["ts"], e["note"], e["category"], e["amount"]) for e in entries])
+        if brain is not None:  # full resurrection: policy + decisions too
+            conn.execute("DELETE FROM policy")
+            conn.executemany("INSERT INTO policy (key, value) VALUES (?,?)",
+                             sorted(brain["policy"].items()))
+            conn.execute("DELETE FROM decisions")
+            conn.executemany(
+                "INSERT INTO decisions (ts, kind, detail) VALUES (?,?,?)",
+                [(d["ts"], d["kind"], d["detail"]) for d in brain["decisions"]])
     state = sweater_state()
+    brain_note = (f", plus her policy and {len(brain['decisions'])} decisions"
+                  if brain is not None else "")
     return {"ok": True, "restored": len(entries), "state": state,
-            "grandma": (f"Fetched it back from Box and re-knitted {len(entries)} stitches, "
-                        f"total {state['grand_total']:.2f}. Box remembers, dear.")}
+            "restored_policy": len(brain["policy"]) if brain else 0,
+            "restored_decisions": len(brain["decisions"]) if brain else 0,
+            "grandma": (f"Fetched it back from Box and re-knitted {len(entries)} stitches"
+                        f"{brain_note}, total {state['grand_total']:.2f}. "
+                        "Box remembers, dear.")}
 
 
 def disaster_drill():
@@ -531,6 +579,7 @@ def disaster_drill():
     restore from Box, verify the sweater matches. Box is the ledger's home,
     not an attachment — this proves it in one click."""
     before = sweater_state()
+    before_brain = brain_snapshot()
     if not BOX_GATEWAY_URL:
         return {"ok": False, "grandma": "No Box connector wired, dear. "
                 "Dying now would be permanent. Connect Box first."}
@@ -538,32 +587,38 @@ def disaster_drill():
         return {"ok": False, "grandma": "Nothing knitted yet, dear. "
                 "File a ledger in Box before we fake my death."}
     filed = file_to_box()  # evidence in Box before the fake death (Claude round 7)
-    with db() as conn:
-        conn.execute("DELETE FROM entries")
-        conn.execute("DELETE FROM filings")  # truly dead: no local file_id left
+    with db() as conn:  # truly dead: every table, brain included (round 9)
+        for table in ("entries", "filings", "policy", "decisions"):
+            conn.execute(f"DELETE FROM {table}")
     r = restore_from_box()
     if not r["ok"]:
         return r
     after = r["state"]
+    after_brain = brain_snapshot()
     match = (after["grand_total"] == before["grand_total"]
              and sum(p["count"] for p in after["patches"])
-             == sum(p["count"] for p in before["patches"]))
+             == sum(p["count"] for p in before["patches"])
+             and after_brain == before_brain)
     r["receipt"] = filed.get("receipt")
     if r["receipt"]:  # re-pin receipt so share card/banner stay truthful post-drill
         rc = r["receipt"]
         with db() as conn:
             conn.execute(
                 "INSERT INTO filings (ts, name, filed, box_file_id, bytes, entries, "
-                "grand_total, verdict, card_name, card_box_file_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "grand_total, verdict, card_name, card_box_file_id, content_hash) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (rc["filed_at"], rc["name"], rc["filed"], rc["box_file_id"], rc["bytes"],
                  rc["entries"], rc["grand_total"], rc["verdict"],
-                 rc.get("card_name"), rc.get("card_box_file_id")))
+                 rc.get("card_name"), rc.get("card_box_file_id"),
+                 rc.get("content_hash")))
     r["drill"] = {"before_total": before["grand_total"],
-                  "after_total": after["grand_total"], "match": match}
+                  "after_total": after["grand_total"], "match": match,
+                  "brain_match": after_brain == before_brain}
     r["grandma"] = (f"The Sprite died. Grandma didn't. Re-knitted {r['restored']} "
                     f"stitches from Box, total {after['grand_total']:.2f} — "
-                    + ("ledger matches, dear. Box remembers everything."
-                       if match else "hmm, totals differ. Box and I will talk."))
+                    + ("ledger matches, dear. Policy, decisions, everything. "
+                       "Box remembers it all."
+                       if match else "hmm, something differs. Box and I will talk."))
     return r
 
 
@@ -591,7 +646,10 @@ def share_svg(filed_override=None):
             f'<text x="{cx}" y="{cy-8}" text-anchor="middle" font-size="19" font-weight="bold" '
             f'fill="{fg}">{_html.escape(p["category"].upper())}</text>'
             f'<text x="{cx}" y="{cy+26}" text-anchor="middle" font-size="32" font-weight="bold" '
-            f'fill="{fg}">{p["total"]:.2f}</text></g>')
+            f'fill="{fg}">{p["total"]:.2f}</text>'
+            + (f'<text x="{cx}" y="{cy+46}" text-anchor="middle" font-size="14" font-weight="bold" '
+               f'letter-spacing="2" fill="#aee9ff">FROZEN</text>' if p.get("frozen") else '')
+            + '</g>')
     reindeer = ('<g transform="rotate(-6 400 400)">'
                 '<ellipse cx="400" cy="430" rx="168" ry="96" fill="#a9744f" stroke="#fff8e7" stroke-width="6" stroke-dasharray="11 6"/>'
                 '<ellipse cx="548" cy="318" rx="74" ry="58" fill="#c08a5e" stroke="#fff8e7" stroke-width="6" stroke-dasharray="11 6" transform="rotate(14 548 318)"/>'
@@ -606,17 +664,44 @@ def share_svg(filed_override=None):
     filed_note = "filed in Box" if filed_box else "ready to file in Box"
     box_line = ("Archived &amp; restorable via Box · Running on Fly Sprite" if filed_box
                 else "Running on Fly Sprite · Box filing ready")
+    # Inline SVG icons, not emoji (round 9): emoji render as tofu boxes in
+    # renderers without a colour-emoji font; paths render everywhere.
+    def snowflake(cx, cy):
+        arms = "".join(
+            f'<path d="M{cx},{cy-15} L{cx},{cy+15}" transform="rotate({a} {cx} {cy})"/>'
+            for a in (0, 60, 120))
+        ticks = "".join(
+            f'<path d="M{cx-6},{cy-11} L{cx},{cy-6} L{cx+6},{cy-11}" '
+            f'transform="rotate({a} {cx} {cy})"/>' for a in (0, 60, 120, 180, 240, 300))
+        return (f'<g class="icon-snowflake" stroke="#fff8e7" stroke-width="3" '
+                f'stroke-linecap="round" fill="none">{arms}{ticks}</g>')
+    yarn_icon = (
+        '<g class="icon-yarn">'
+        '<path d="M84,22 L122,58 M122,22 L84,58" stroke="#c0c8d0" stroke-width="4" stroke-linecap="round"/>'
+        '<circle cx="103" cy="42" r="21" fill="#ff2e88" stroke="#fff8e7" stroke-width="3"/>'
+        '<path d="M85,32 q18,-10 36,0 M83,44 q20,-10 40,0 M87,56 q16,-9 32,0" fill="none" '
+        'stroke="#ffd23f" stroke-width="3.5" stroke-linecap="round"/>'
+        '<path d="M120,58 q16,8 8,20" fill="none" stroke="#ff2e88" stroke-width="3.5" stroke-linecap="round"/></g>')
+    grandma_icon = (
+        '<g class="icon-grandma">'
+        '<circle cx="78" cy="678" r="10" fill="#e8e8e8" stroke="#5b2333" stroke-width="2.5"/>'
+        '<circle cx="78" cy="698" r="17" fill="#f2c9a0" stroke="#5b2333" stroke-width="2.5"/>'
+        '<path d="M61,692 a17,17 0 0 1 34,0 l0,-4 a17,13 0 0 0 -34,0 Z" fill="#e8e8e8"/>'
+        '<circle cx="71" cy="698" r="6" fill="none" stroke="#3d0c1e" stroke-width="2.5"/>'
+        '<circle cx="86" cy="698" r="6" fill="none" stroke="#3d0c1e" stroke-width="2.5"/>'
+        '<path d="M77,698 h3 M71,708 q7,5 14,0" fill="none" stroke="#3d0c1e" '
+        'stroke-width="2.5" stroke-linecap="round"/></g>')
     return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" font-family="Georgia,serif">
 <rect width="800" height="800" fill="#5b2333"/>
 <defs><pattern id="knit" width="26" height="18" patternUnits="userSpaceOnUse"><path d="M2,3 L13,15 L24,3" fill="none" stroke="rgba(255,248,231,.28)" stroke-width="3"/></pattern></defs>
-<text x="400" y="52" text-anchor="middle" font-size="34" font-weight="bold" fill="#fff8e7">🧶 Grandma Knits Your Receipts</text>
+{yarn_icon}<text x="420" y="52" text-anchor="middle" font-size="34" font-weight="bold" fill="#fff8e7">Grandma Knits Your Receipts</text>
 <g transform="translate(0,60)">
 <path d="M268,150 L104,308 L178,388 L262,300 Z" fill="#0a7d42"/>
 <path d="M532,150 L696,308 L622,388 L538,300 Z" fill="#ff2e88"/>
 <path d="M262,138 L538,138 L556,592 L244,592 Z" fill="#8c1d40"/>
 <path d="M268,150 L104,308 L178,388 L262,300 Z" fill="url(#knit)"/><path d="M532,150 L696,308 L622,388 L538,300 Z" fill="url(#knit)"/>
 <path d="M262,138 L538,138 L556,592 L244,592 Z" fill="url(#knit)"/>
-<text x="250" y="196" font-size="26" text-anchor="middle" fill="#fff8e7">❄</text><text x="550" y="196" font-size="26" text-anchor="middle" fill="#fff8e7">❄</text>
+{snowflake(250, 196)}{snowflake(550, 196)}
 <rect x="246" y="540" width="308" height="52" fill="#0a7d42"/>
 <circle cx="270" cy="606" r="13" fill="#ff2e88"/><circle cx="330" cy="606" r="13" fill="#ffd23f"/><circle cx="390" cy="606" r="13" fill="#06d6a0"/><circle cx="450" cy="606" r="13" fill="#00b4d8"/><circle cx="510" cy="606" r="13" fill="#ff5d00"/>
 <ellipse cx="400" cy="126" rx="92" ry="40" fill="none" stroke="#ffd23f" stroke-width="10" stroke-dasharray="9 6"/>
@@ -625,9 +710,9 @@ def share_svg(filed_override=None):
 <g transform="rotate(-12 590 225)"><rect x="505" y="193" width="170" height="64" rx="10" fill="none" stroke="#ff0000" stroke-width="6"/>
 <text x="590" y="221" text-anchor="middle" font-size="17" font-weight="bold" fill="#ff0000">CERTIFIED UGLY</text>
 <text x="590" y="247" text-anchor="middle" font-size="15" font-weight="bold" fill="#ff0000">{state["ugly_score"]}/10 · NO REFUNDS</text></g></g>
-<text x="400" y="700" text-anchor="middle" font-size="20" font-style="italic" fill="#ffd23f">👵 “{_html.escape(verdict)}”</text>
-<text x="400" y="732" text-anchor="middle" font-size="21" fill="#fff8e7">Sweater total {state["grand_total"]:.2f} · {filed_note}</text>
-<text x="400" y="764" text-anchor="middle" font-size="19" font-weight="bold" fill="#06d6a0">{box_line}</text>
+{grandma_icon}<text x="420" y="700" text-anchor="middle" font-size="20" font-style="italic" fill="#ffd23f">“{_html.escape(verdict)}”</text>
+<text x="400" y="742" text-anchor="middle" font-size="21" fill="#fff8e7">Sweater total {state["grand_total"]:.2f} · {filed_note}</text>
+<text x="400" y="770" text-anchor="middle" font-size="19" font-weight="bold" fill="#06d6a0">{box_line}</text>
 </svg>'''
 
 
@@ -662,16 +747,20 @@ def file_to_box():
     upload/files/content with attributes sent before the file part.
     """
     sid = re.sub(r"[^a-zA-Z0-9-]", "", SESSION.get())[:8]
-    _state0 = sweater_state()
+    body = ledger_text().encode()
+    content_hash = hashlib.sha256(body).hexdigest()
     _last = last_filing()
+    # Dedup on the archived bytes themselves (round 9). The old check —
+    # same entry count + same total — silently skipped re-filing after a
+    # freeze/negotiation/decision changed the brain but not the numbers,
+    # so Box kept a stale grandma. Legacy rows have no hash: re-file once.
     if (_last and _last["filed"] == "box" and BOX_GATEWAY_URL
-            and _last["entries"] == sum(p["count"] for p in _state0["patches"])
-            and abs(_last["grand_total"] - _state0["grand_total"]) < 0.005):
+            and _last.get("content_hash") == content_hash
+            and _last.get("card_box_file_id")):
         return {"ok": True, "filed": "box", "name": _last["name"],
                 "box_file_id": _last["box_file_id"], "receipt": _last,
                 "grandma": "Already filed in Box, dear. Grandma doesn't knit the same stitch twice."}
-    name = f"grandmas-ledger-{sid + '-' if sid else ''}{datetime.now(timezone.utc):%Y%m%d-%H%M%S}.txt"
-    body = ledger_text().encode()
+    name = f"grandmas-ledger-{sid + '-' if sid else ''}{datetime.now(timezone.utc):%Y%m%d-%H%M%S-%f}.txt"
     state = sweater_state()
     over = [p for p in state["patches"] if p["over"]]
     if over:
@@ -687,7 +776,8 @@ def file_to_box():
     receipt = {"filed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                "name": name, "bytes": len(body),
                "entries": sum(p["count"] for p in state["patches"]),
-               "grand_total": state["grand_total"], "verdict": verdict}
+               "grand_total": state["grand_total"], "verdict": verdict,
+               "content_hash": content_hash}
     # Round 6: Box gets the evidence AND the artwork — ledger + sweater card.
     card_name = name.replace("grandmas-ledger-", "grandmas-sweater-").replace(".txt", ".svg")
     receipt.update(card_name=card_name, card_box_file_id=None)
@@ -712,11 +802,11 @@ def file_to_box():
     with db() as conn:
         conn.execute(
             "INSERT INTO filings (ts, name, filed, box_file_id, bytes, entries, "
-            "grand_total, verdict, card_name, card_box_file_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "grand_total, verdict, card_name, card_box_file_id, content_hash) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (receipt["filed_at"], name, receipt["filed"], receipt["box_file_id"],
              receipt["bytes"], receipt["entries"], receipt["grand_total"], verdict,
-             receipt["card_name"], receipt["card_box_file_id"]))
+             receipt["card_name"], receipt["card_box_file_id"], content_hash))
     return {"ok": True, "filed": receipt["filed"], "name": name,
             "box_file_id": receipt["box_file_id"], "receipt": receipt,
             "grandma": grandma}

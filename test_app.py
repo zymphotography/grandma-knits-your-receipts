@@ -190,10 +190,77 @@ def test_round8_agent_decisions():
     assert app.sweater_state()["frozen"] == []
 
 
+def test_round9_share_icons_and_brain_resurrection():
+    import json as _json
+    app.reset_ledger()
+    app.add_entry("coffee 4.50"); app.add_entry("rent 900")
+    svg = app.share_svg()
+    # No emoji tofu on the share card: inline SVG icons instead.
+    for emoji in ("🧶", "❄", "👵"):
+        assert emoji not in svg
+    assert 'class="icon-yarn"' in svg and 'class="icon-grandma"' in svg
+    assert svg.count('class="icon-snowflake"') == 2
+
+    # Mock Box: uploads stored by id, listing + content read back.
+    store, uploads = {}, []
+
+    def fake_upload(name, body, content_type):
+        fid = str(100 + len(uploads))
+        uploads.append(name)
+        store[fid] = (name, body)
+        return fid
+
+    def fake_get(path):
+        if "/2.0/folders/0/items" in path:
+            return _json.dumps({"entries": [
+                {"id": fid, "name": name} for fid, (name, _) in store.items()
+            ]}).encode()
+        fid = path.split("/files/")[1].split("/")[0]
+        return store[fid][1]
+
+    old = (app.BOX_GATEWAY_URL, app._box_upload, app._box_get)
+    app.BOX_GATEWAY_URL = "http://sprite.internal/v1/gateway/box/test"
+    app._box_upload, app._box_get = fake_upload, fake_get
+    try:
+        app.add_entry("coffee 100")  # bust: freeze+clawback+auto-file
+        assert "coffee" in app.frozen_categories()
+        n_after_bust = len(uploads)
+        assert n_after_bust >= 2  # ledger + card auto-filed
+        # Brain-only changes (entries/total unchanged) must re-file:
+        # old count+total dedup silently skipped these (round 9 bug).
+        app.add_entry("raise coffee budget to 160")
+        app.add_entry("deal")
+        app.add_entry("sorry grandma unfreeze coffee")
+        r = app.file_to_box()
+        assert len(uploads) > n_after_bust, "policy/decision change not re-filed"
+        brain = app.parse_ledger_brain(store[r["box_file_id"]][1].decode())
+        kinds = [d["kind"] for d in brain["decisions"]]
+        assert "auto_file" in kinds and "deal_closed" in kinds
+        assert "unfreeze_with_terms" in kinds and "freeze" in kinds
+        assert brain["policy"]["budget:coffee"] == "94"
+        assert "frozen:coffee" not in brain["policy"]
+        # Unchanged brain still dedups (no duplicate upload).
+        n = len(uploads)
+        assert app.file_to_box()["box_file_id"] == r["box_file_id"]
+        assert len(uploads) == n
+        # Drill wipes every table and resurrects the whole brain from Box.
+        before = app.brain_snapshot()
+        d = app.disaster_drill()
+        assert d["ok"] and d["drill"]["match"] is True
+        assert d["drill"]["brain_match"] is True
+        assert app.brain_snapshot() == before
+        assert app.effective_budgets()["coffee"] == 94
+        assert app.frozen_categories() == []
+    finally:
+        app.BOX_GATEWAY_URL, app._box_upload, app._box_get = old
+    app.reset_ledger()
+
+
 if __name__ == "__main__":
     test_parse(); test_page_safety_and_demo(); test_add_and_state(); test_ledger_and_local_file()
     test_box_retry_once_on_500(); test_restore_from_box_and_share(); test_reset_clears_everything()
     test_round8_agent_decisions(); test_page_js_parses()
+    test_round9_share_icons_and_brain_resurrection()
     print("ALL TESTS PASS")
 
 
